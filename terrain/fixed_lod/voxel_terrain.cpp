@@ -1,4 +1,7 @@
 #include "voxel_terrain.h"
+
+#include <algorithm>
+#include <limits>
 #include "../../constants/voxel_constants.h"
 #include "../../constants/voxel_string_names.h"
 #include "../../edition/voxel_tool_terrain.h"
@@ -6,6 +9,7 @@
 #include "../../engine/voxel_engine.h"
 #include "../../engine/voxel_engine_updater.h"
 #include "../../generators/generate_block_task.h"
+#include "../../generators/voxel_generator_script.h"
 #include "../../meshers/blocky/voxel_mesher_blocky.h"
 #include "../../meshers/mesh_block_task.h"
 #include "../../storage/voxel_buffer_gd.h"
@@ -24,6 +28,7 @@
 #include "../../util/godot/classes/shader_material.h"
 #include "../../util/godot/core/array.h"
 #include "../../util/godot/core/string.h"
+#include "../../util/godot/core/typed_array.h"
 #include "../../util/macros.h"
 #include "../../util/math/conv.h"
 #include "../../util/profiling.h"
@@ -67,11 +72,36 @@ VoxelTerrain::VoxelTerrain() {
 				ZN_PRINT_VERBOSE("Cancelling ApplyMeshUpdateTask, volume_id is invalid");
 				return;
 			}
+			const ProfilingClock clock;
+			const uint64_t waited_us = clock.time_before - queued_at_us;
+			self->_stats.time_mesh_queue_wait_total_us += waited_us;
+			++self->_stats.mesh_tasks_applied_total;
+			self->_stats.mesh_queue_wait_max_since_start_us =
+					math::max(self->_stats.mesh_queue_wait_max_since_start_us, waited_us);
 			self->apply_mesh_update(data);
+			self->_stats.time_apply_mesh_total_us += clock.get_elapsed_microseconds();
 		}
 		VolumeID volume_id;
 		VoxelTerrain *self = nullptr;
 		VoxelEngine::BlockMeshOutput data;
+		uint64_t queued_at_us = 0;
+	};
+	struct ApplyDataUpdateTask : public ITimeSpreadTask {
+		void run(TimeSpreadTaskContext &ctx) override {
+			if (!VoxelEngine::get_singleton().is_volume_valid(volume_id) ||
+					self->_streaming_dependency != dependency.lock()) {
+				return;
+			}
+			const auto it = self->_loading_blocks.find(data.position);
+			if (it != self->_loading_blocks.end() && it->second.request_id == request_id) {
+				self->apply_data_block_response_timed(data);
+			}
+		}
+		VolumeID volume_id;
+		VoxelTerrain *self;
+		std::weak_ptr<StreamingDependency> dependency;
+		VoxelEngine::BlockDataOutput data;
+		uint64_t request_id;
 	};
 
 	// Mesh updates are spread over frames by scheduling them in a task runner of VoxelEngine,
@@ -79,17 +109,41 @@ VoxelTerrain::VoxelTerrain() {
 	// because this kind of task scheduling would otherwise delay the update by 1 frame
 	VoxelEngine::VolumeCallbacks callbacks;
 	callbacks.data = this;
+	callbacks.has_collision_work = [](void *cb_data) {
+		return !static_cast<VoxelTerrain *>(cb_data)->_pending_collisions.empty();
+	};
+	callbacks.apply_collisions = [](void *cb_data, uint64_t budget_us) {
+		static_cast<VoxelTerrain *>(cb_data)->process_collision_queue(budget_us);
+	};
 	callbacks.mesh_output_callback = [](void *cb_data, VoxelEngine::BlockMeshOutput &ob) {
 		VoxelTerrain *self = reinterpret_cast<VoxelTerrain *>(cb_data);
 		ApplyMeshUpdateTask *task = ZN_NEW(ApplyMeshUpdateTask);
 		task->volume_id = self->_volume_id;
 		task->self = self;
 		task->data = std::move(ob);
+		task->queued_at_us = Time::get_singleton()->get_ticks_usec();
 		VoxelEngine::get_singleton().push_main_thread_time_spread_task(task);
 	};
 	callbacks.data_output_callback = [](void *cb_data, VoxelEngine::BlockDataOutput &ob) {
 		VoxelTerrain *self = reinterpret_cast<VoxelTerrain *>(cb_data);
-		self->apply_data_block_response(ob);
+		if (!self->_data_block_apply_budget_enabled || ob.type == VoxelEngine::BlockDataOutput::TYPE_SAVED) {
+			self->apply_data_block_response_timed(ob);
+			return;
+		}
+		const auto it = self->_loading_blocks.find(ob.position);
+		if (it == self->_loading_blocks.end()) {
+			if (!ob.dropped) {
+				++self->_stats.dropped_block_loads;
+			}
+			return;
+		}
+		ApplyDataUpdateTask *task = ZN_NEW(ApplyDataUpdateTask);
+		task->volume_id = self->_volume_id;
+		task->self = self;
+		task->dependency = self->_streaming_dependency;
+		task->request_id = it->second.request_id;
+		task->data = std::move(ob);
+		VoxelEngine::get_singleton().push_main_thread_data_apply_task(task);
 	};
 
 	_volume_id = VoxelEngine::get_singleton().add_volume(callbacks);
@@ -221,6 +275,8 @@ void VoxelTerrain::set_mesh_block_size(unsigned int mesh_block_size) {
 		// We could also be doing that before or after their are shifted.
 		viewer.state.mesh_box = Box3i();
 		viewer.prev_state.mesh_box = Box3i();
+		viewer.state.collision_box = Box3i();
+		viewer.prev_state.collision_box = Box3i();
 	}
 
 #ifdef VOXEL_ENABLE_INSTANCER
@@ -322,7 +378,39 @@ void VoxelTerrain::get_viewers_in_area(StdVector<ViewerID> &out_viewer_ids, Box3
 }
 
 void VoxelTerrain::set_generate_collisions(bool enabled) {
+	if (_generate_collisions == enabled) {
+		return;
+	}
 	_generate_collisions = enabled;
+	_pending_collisions.clear();
+	_stats.collision_oldest_pending_us = 0;
+	_mesh_map.for_each_block([this, enabled](VoxelMeshBlockVT &block) {
+		block.collision_payload_current = false;
+		block.collision_ready = false;
+		if (enabled) {
+			try_schedule_mesh_update(block);
+		} else {
+			block.drop_collision();
+			block.set_collision_enabled(false);
+		}
+	});
+}
+
+void VoxelTerrain::set_collision_view_distance(int distance) {
+	ERR_FAIL_COND(distance < 0);
+	_collision_view_distance = distance;
+}
+
+int VoxelTerrain::get_collision_view_distance() const {
+	return _collision_view_distance;
+}
+
+void VoxelTerrain::set_collision_submission_budget_enabled(bool enabled) {
+	_collision_submission_budget_enabled = enabled;
+}
+
+bool VoxelTerrain::is_collision_submission_budget_enabled() const {
+	return _collision_submission_budget_enabled;
 }
 
 void VoxelTerrain::set_collision_layer(int layer) {
@@ -406,12 +494,14 @@ bool VoxelTerrain::is_automatic_loading_enabled() const {
 
 void VoxelTerrain::try_schedule_mesh_update(VoxelMeshBlockVT &mesh_block) {
 	ZN_PROFILE_SCOPE();
-	if (mesh_block.is_in_update_list) {
+	if (_mesher.is_null() || mesh_block.is_in_update_list || mesh_block.pending_mesh_revision != 0) {
 		// Already in the list
 		return;
 	}
-	if (mesh_block.mesh_viewers.get() == 0 && mesh_block.collision_viewers.get() == 0) {
-		// No viewers want mesh on this block (why even call this function then?)
+	const bool needs_visual = mesh_block.mesh_viewers.get() > 0 && !mesh_block.visual_current;
+	const bool needs_collision = _generate_collisions && mesh_block.collision_viewers.get() > 0 &&
+			!mesh_block.collision_payload_current;
+	if (!needs_visual && !needs_collision) {
 		return;
 	}
 
@@ -426,11 +516,19 @@ void VoxelTerrain::try_schedule_mesh_update(VoxelMeshBlockVT &mesh_block) {
 	const bool data_available = _data->has_all_blocks_in_area(data_box, 0);
 
 	if (data_available) {
-		// Regardless of if the updater is updating the block already,
-		// the block could have been modified again so we schedule another update
 		mesh_block.is_in_update_list = true;
 		_blocks_pending_update.push_back(mesh_block.position);
 	}
+}
+
+void VoxelTerrain::invalidate_block_mesh(VoxelMeshBlockVT &block, bool edited) {
+	block.mesh_revision = ++_next_mesh_revision;
+	block.visual_current = false;
+	block.collision_payload_current = false;
+	block.collision_ready = false;
+	block.collision_edit_priority |= edited;
+	_pending_collisions.erase(block.position);
+	try_schedule_mesh_update(block);
 }
 
 void VoxelTerrain::view_mesh_block(Vector3i bpos, bool mesh_flag, bool collision_flag) {
@@ -444,6 +542,7 @@ void VoxelTerrain::view_mesh_block(Vector3i bpos, bool mesh_flag, bool collision
 	if (block == nullptr) {
 		// Create if not found
 		block = ZN_NEW(VoxelMeshBlockVT(bpos, get_mesh_block_size()));
+		block->mesh_revision = ++_next_mesh_revision;
 		block->set_world(get_world_3d());
 		_mesh_map.set_block(bpos, block);
 	}
@@ -456,16 +555,7 @@ void VoxelTerrain::view_mesh_block(Vector3i bpos, bool mesh_flag, bool collision
 		block->collision_viewers.add();
 	}
 
-	// This is needed in case a viewer wants to view meshes in places data blocks are already present.
-	// Before that, meshes were updated only when a data block was loaded or modified,
-	// so changing block size or viewer flags did not make meshes appear.
 	try_schedule_mesh_update(*block);
-
-	// TODO this logic schedules a mesh update even if there is a mesh already. It hides the fact that mixing up
-	// viewers with collisions and viewers without will not actually create colliders/meshes individually.
-
-	// TODO viewers with varying flags during the game is not supported at the moment.
-	// They have to be re-created, which may cause world re-load...
 }
 
 void VoxelTerrain::unview_mesh_block(Vector3i bpos, bool mesh_flag, bool collision_flag) {
@@ -477,18 +567,33 @@ void VoxelTerrain::unview_mesh_block(Vector3i bpos, bool mesh_flag, bool collisi
 	if (mesh_flag) {
 		block->mesh_viewers.remove();
 		if (block->mesh_viewers.get() == 0) {
-			// Mesh no longer required
+			const ProfilingClock clock;
 			block->drop_mesh();
 			block->set_visible(false);
+			block->visual_current = false;
+			if (block->visual_loaded) {
+				block->visual_loaded = false;
+				if (_visual_view_budget_enabled) {
+					_visual_mesh_block_exits.push_back(bpos);
+				}
+			}
+			_stats.time_detect_drop_mesh_us += clock.get_elapsed_microseconds();
 		}
 	}
 
 	if (collision_flag) {
 		block->collision_viewers.remove();
 		if (block->collision_viewers.get() == 0) {
-			// Collision no longer required
+			const ProfilingClock clock;
+			_pending_collisions.erase(bpos);
 			block->drop_collision();
 			block->set_collision_enabled(false);
+			block->collision_payload_current = false;
+			block->collision_ready = false;
+			block->collision_edit_priority = false;
+			const uint64_t elapsed = clock.get_elapsed_microseconds();
+			_stats.time_detect_drop_collision_us += elapsed;
+			_stats.time_release_collision_total_us += elapsed;
 		}
 	}
 
@@ -557,6 +662,14 @@ void VoxelTerrain::save_all_modified_blocks(bool with_copy, std::shared_ptr<Asyn
 
 const VoxelTerrain::Stats &VoxelTerrain::get_stats() const {
 	return _stats;
+}
+
+void VoxelTerrain::set_data_block_apply_budget_enabled(bool enabled) {
+	_data_block_apply_budget_enabled = enabled;
+}
+
+bool VoxelTerrain::is_data_block_apply_budget_enabled() const {
+	return _data_block_apply_budget_enabled;
 }
 
 Node3D *VoxelTerrain::convert_to_nodes(const BitField<NodeConversionFlags> flags) const {
@@ -676,6 +789,37 @@ Dictionary VoxelTerrain::_b_get_statistics() const {
 	d["dropped_block_loads"] = _stats.dropped_block_loads;
 	d["dropped_block_meshs"] = _stats.dropped_block_meshs;
 	d["updated_blocks"] = _stats.updated_blocks;
+	d["tracked_mesh_blocks"] = _mesh_map.get_block_count();
+	d["collision_surface_triangles_applied_total"] = _stats.collision_surface_triangles_applied_total;
+	d["time_detect_pair_us"] = _stats.time_detect_pair_us;
+	d["time_detect_data_us"] = _stats.time_detect_data_us;
+	d["time_detect_mesh_view_us"] = _stats.time_detect_mesh_view_us;
+	d["time_detect_mesh_unview_us"] = _stats.time_detect_mesh_unview_us;
+	d["time_detect_drop_mesh_us"] = _stats.time_detect_drop_mesh_us;
+	d["time_detect_drop_collision_us"] = _stats.time_detect_drop_collision_us;
+	d["time_detect_exit_signal_us"] = _stats.time_detect_exit_signal_us;
+	d["visual_view_steps"] = _stats.visual_view_steps;
+	d["visual_view_pending_steps"] = _stats.visual_view_pending_steps;
+	d["time_apply_data_total_us"] = _stats.time_apply_data_total_us;
+	d["data_apply_max_result_us"] = _stats.data_apply_max_result_us;
+	d["time_apply_mesh_total_us"] = _stats.time_apply_mesh_total_us;
+	d["time_apply_mesh_visual_total_us"] = _stats.time_apply_mesh_visual_total_us;
+	d["time_apply_mesh_collision_total_us"] = _stats.time_apply_mesh_collision_total_us;
+	d["time_prepare_collision_faces_total_us"] = _stats.time_prepare_collision_faces_total_us;
+	d["time_create_collision_resource_total_us"] = _stats.time_create_collision_resource_total_us;
+	d["time_attach_collision_total_us"] = _stats.time_attach_collision_total_us;
+	d["time_release_collision_total_us"] = _stats.time_release_collision_total_us;
+	d["time_prioritize_collisions_total_us"] = _stats.time_prioritize_collisions_total_us;
+	d["collision_commits_total"] = _stats.collision_commits_total;
+	d["collision_only_mesh_tasks_total"] = _stats.collision_only_mesh_tasks_total;
+	d["collision_wait_max_us"] = _stats.collision_wait_max_us;
+	d["collision_commit_max_us"] = _stats.collision_commit_max_us;
+	d["collision_queue_size"] = _pending_collisions.size();
+	d["collision_oldest_pending_us"] = _pending_collisions.empty() ? uint64_t(0) : _stats.collision_oldest_pending_us;
+	d["time_apply_enter_signal_total_us"] = _stats.time_apply_enter_signal_total_us;
+	d["time_mesh_queue_wait_total_us"] = _stats.time_mesh_queue_wait_total_us;
+	d["mesh_tasks_applied_total"] = _stats.mesh_tasks_applied_total;
+	d["mesh_queue_wait_max_since_start_us"] = _stats.mesh_queue_wait_max_since_start_us;
 
 	return d;
 }
@@ -711,11 +855,19 @@ void VoxelTerrain::stop_updater() {
 	}
 
 	_blocks_pending_update.clear();
+	_pending_collisions.clear();
+	_mesh_map.for_each_block([this](VoxelMeshBlockVT &block) {
+		block.mesh_revision = ++_next_mesh_revision;
+		block.pending_mesh_revision = 0;
+		block.visual_current = false;
+		block.collision_payload_current = false;
+		block.collision_ready = false;
+	});
 }
 
 void VoxelTerrain::remesh_all_blocks() {
 	_mesh_map.for_each_block([this](VoxelMeshBlockVT &block) { //
-		try_schedule_mesh_update(block);
+		invalidate_block_mesh(block, false);
 	});
 }
 
@@ -735,6 +887,7 @@ void VoxelTerrain::generate_block_async(Vector3i block_position) {
 	// }
 
 	LoadingBlock new_loading_block;
+	new_loading_block.request_id = ++_next_load_request_id;
 	const Box3i block_box(_data->block_to_voxel(block_position), Vector3iUtil::create(_data->get_block_size()));
 	for (size_t i = 0; i < _paired_viewers.size(); ++i) {
 		const PairedViewer &viewer = _paired_viewers[i];
@@ -770,11 +923,15 @@ void VoxelTerrain::stop_streamer() {
 }
 
 void VoxelTerrain::clear_mesh_map() {
+	_pending_collisions.clear();
 #ifdef VOXEL_ENABLE_INSTANCER
 	if (_instancer != nullptr) {
 		VoxelInstancer &instancer = *_instancer;
 		_mesh_map.for_each_block([&instancer, this](VoxelMeshBlockVT &block) { //
 			instancer.on_mesh_block_exit(block.position, 0);
+			if (_visual_view_budget_enabled && block.visual_loaded) {
+				_visual_mesh_block_exits.push_back(block.position);
+			}
 			if (block.is_loaded) {
 				emit_mesh_block_exited(block.position);
 			}
@@ -783,6 +940,9 @@ void VoxelTerrain::clear_mesh_map() {
 #endif
 	{
 		_mesh_map.for_each_block([this](VoxelMeshBlockVT &block) { //
+			if (_visual_view_budget_enabled && block.visual_loaded) {
+				_visual_mesh_block_exits.push_back(block.position);
+			}
 			if (block.is_loaded) {
 				emit_mesh_block_exited(block.position);
 			}
@@ -790,6 +950,7 @@ void VoxelTerrain::clear_mesh_map() {
 	}
 
 	_mesh_map.clear();
+	flush_mesh_block_exits();
 }
 
 void VoxelTerrain::reset_map() {
@@ -820,7 +981,7 @@ void VoxelTerrain::post_edit_voxel(Vector3i pos) {
 	post_edit_area(Box3i(pos, Vector3i(1, 1, 1)), true);
 }
 
-void VoxelTerrain::try_schedule_mesh_update_from_data(const Box3i &box_in_voxels) {
+void VoxelTerrain::try_schedule_mesh_update_from_data(const Box3i &box_in_voxels, bool edited) {
 	ZN_PROFILE_SCOPE();
 	if (_mesher.is_null()) {
 		// No mesher, can't do updates
@@ -828,12 +989,12 @@ void VoxelTerrain::try_schedule_mesh_update_from_data(const Box3i &box_in_voxels
 	}
 	// We pad by 1 because neighbor blocks might be affected visually (for example, baked ambient occlusion)
 	const Box3i mesh_box = box_in_voxels.padded(1).downscaled(get_mesh_block_size());
-	mesh_box.for_each_cell([this](Vector3i pos) {
+	mesh_box.for_each_cell([this, edited](Vector3i pos) {
 		VoxelMeshBlockVT *block = _mesh_map.get_block(pos);
 		// There isn't necessarily a mesh block, if the edit happens in a boundary,
 		// or if it is done next to a viewer that doesn't need meshes
 		if (block != nullptr) {
-			try_schedule_mesh_update(*block);
+			invalidate_block_mesh(*block, edited);
 		}
 	});
 }
@@ -856,7 +1017,7 @@ void VoxelTerrain::post_edit_area(Box3i box_in_voxels, bool update_mesh) {
 	}
 
 	if (update_mesh) {
-		try_schedule_mesh_update_from_data(box_in_voxels);
+		try_schedule_mesh_update_from_data(box_in_voxels, true);
 
 #ifdef VOXEL_ENABLE_INSTANCER
 		if (_instancer != nullptr) {
@@ -1177,7 +1338,47 @@ void VoxelTerrain::emit_mesh_block_entered(Vector3i bpos) {
 }
 
 void VoxelTerrain::emit_mesh_block_exited(Vector3i bpos) {
-	emit_signal(VoxelStringNames::get_singleton().mesh_block_exited, bpos);
+	static const StringName batch_signal("mesh_blocks_exited");
+	const StringName &individual_signal = VoxelStringNames::get_singleton().mesh_block_exited;
+	if (has_connections(batch_signal)) {
+		_mesh_block_exits.push_back(bpos);
+	}
+	if (has_connections(individual_signal)) {
+		const ProfilingClock clock;
+		emit_signal(individual_signal, bpos);
+		_stats.time_detect_exit_signal_us += clock.get_elapsed_microseconds();
+	}
+}
+
+void VoxelTerrain::flush_mesh_block_exits() {
+	if (!_visual_mesh_block_exits.empty()) {
+		const ProfilingClock clock;
+		static const StringName visual_signal("visual_mesh_blocks_exited");
+		if (has_connections(visual_signal)) {
+			TypedArray<Vector3i> positions;
+			positions.resize(_visual_mesh_block_exits.size());
+			for (size_t i = 0; i < _visual_mesh_block_exits.size(); ++i) {
+				positions[i] = _visual_mesh_block_exits[i];
+			}
+			_visual_mesh_block_exits.clear();
+			emit_signal(visual_signal, positions);
+		} else {
+			_visual_mesh_block_exits.clear();
+		}
+		_stats.time_detect_exit_signal_us += clock.get_elapsed_microseconds();
+	}
+	if (_mesh_block_exits.empty()) {
+		return;
+	}
+	TypedArray<Vector3i> positions;
+	positions.resize(_mesh_block_exits.size());
+	for (size_t i = 0; i < _mesh_block_exits.size(); ++i) {
+		positions[i] = _mesh_block_exits[i];
+	}
+	_mesh_block_exits.clear();
+	const ProfilingClock clock;
+	emit_signal(StringName("mesh_blocks_exited"), positions);
+	_stats.time_detect_exit_signal_us += clock.get_elapsed_microseconds();
 }
 
 bool VoxelTerrain::try_get_paired_viewer_index(ViewerID id, size_t &out_i) const {
@@ -1265,6 +1466,15 @@ void VoxelTerrain::process() {
 
 void VoxelTerrain::process_viewers() {
 	ProfilingClock profiling_clock;
+	_stats.time_detect_pair_us = 0;
+	_stats.time_detect_data_us = 0;
+	_stats.time_detect_mesh_view_us = 0;
+	_stats.time_detect_mesh_unview_us = 0;
+	_stats.time_detect_drop_mesh_us = 0;
+	_stats.time_detect_drop_collision_us = 0;
+	_stats.time_detect_exit_signal_us = 0;
+	_stats.visual_view_steps = 0;
+	_stats.visual_view_pending_steps = 0;
 
 	// Ordered by ascending index in paired viewers list
 	StdVector<size_t> unpaired_viewer_indexes;
@@ -1297,7 +1507,7 @@ void VoxelTerrain::process_viewers() {
 				p.prev_state = p.state;
 				p.state.data_box = Box3i();
 				p.state.mesh_box = Box3i();
-				unpaired_viewer_indexes.push_back(i);
+				p.state.collision_box = Box3i();
 			}
 		}
 
@@ -1326,8 +1536,16 @@ void VoxelTerrain::process_viewers() {
 					// New viewer
 					PairedViewer p;
 					p.id = viewer_id;
+					const VoxelEngine &engine = VoxelEngine::get_singleton();
+					// Fixed-Lod blocky worlds with a scripted generator do not depend on
+					// multipass's rectangular reservation or multiplayer block notifications.
+					const Ref<VoxelGeneratorScript> script_generator = self.get_generator();
+					p.budget_visual = self._visual_view_budget_enabled && self._multiplayer_synchronizer == nullptr &&
+							script_generator.is_valid() &&
+							viewer.view_distances.horizontal >= 256 && engine.is_viewer_requiring_visuals(viewer_id) &&
+							!engine.is_viewer_requiring_collisions(viewer_id);
 					paired_viewer_index = self._paired_viewers.size();
-					self._paired_viewers.push_back(p);
+					self._paired_viewers.push_back(std::move(p));
 					ZN_PRINT_VERBOSE(format("Pairing viewer {} to VoxelTerrain", viewer_id));
 				}
 
@@ -1367,16 +1585,28 @@ void VoxelTerrain::process_viewers() {
 							math::ceildiv(state.horizontal_view_distance_voxels, mesh_block_size);
 					const int view_distance_mesh_blocks_v =
 							math::ceildiv(state.vertical_view_distance_voxels, mesh_block_size);
+					int collision_blocks_h = view_distance_mesh_blocks_h;
+					int collision_blocks_v = view_distance_mesh_blocks_v;
+					if (self._collision_view_distance > 0 && state.horizontal_view_distance_voxels > 0) {
+						const int collision_h = math::min(state.horizontal_view_distance_voxels, self._collision_view_distance);
+						const int64_t view_h = state.horizontal_view_distance_voxels;
+						const int64_t scaled_v = int64_t(state.vertical_view_distance_voxels) * collision_h;
+						const int collision_v = (scaled_v + view_h - 1) / view_h;
+						collision_blocks_h = math::ceildiv(collision_h, mesh_block_size);
+						collision_blocks_v = math::ceildiv(collision_v, mesh_block_size);
+					}
 
 					const int render_to_data_factor = (mesh_block_size / data_block_size);
 					const Vector3i mesh_block_pos = math::floordiv(state.local_position_voxels, mesh_block_size);
 
 					// Adding one block of padding because meshing requires neighbors
-					view_distance_data_blocks_h = view_distance_mesh_blocks_h * render_to_data_factor + 1;
-					view_distance_data_blocks_v = view_distance_mesh_blocks_v * render_to_data_factor + 1;
+					view_distance_data_blocks_h = (state.requires_meshes ? view_distance_mesh_blocks_h : collision_blocks_h) *
+							render_to_data_factor + 1;
+					view_distance_data_blocks_v = (state.requires_meshes ? view_distance_mesh_blocks_v : collision_blocks_v) *
+							render_to_data_factor + 1;
 
 					data_block_pos = mesh_block_pos * render_to_data_factor;
-					state.mesh_box = Box3i::from_center_extents(
+					state.mesh_box = state.requires_meshes ? Box3i::from_center_extents(
 											 mesh_block_pos,
 											 Vector3i(
 													 view_distance_mesh_blocks_h,
@@ -1384,7 +1614,10 @@ void VoxelTerrain::process_viewers() {
 													 view_distance_mesh_blocks_h
 											 )
 					)
-											 .clipped(bounds_in_mesh_blocks);
+											 .clipped(bounds_in_mesh_blocks) : Box3i();
+					state.collision_box = state.requires_collisions ?
+							Box3i::from_center_extents(mesh_block_pos, Vector3i(collision_blocks_h, collision_blocks_v, collision_blocks_h))
+									.clipped(bounds_in_mesh_blocks) : Box3i();
 
 				} else {
 					view_distance_data_blocks_h = math::ceildiv(state.horizontal_view_distance_voxels, data_block_size);
@@ -1392,6 +1625,7 @@ void VoxelTerrain::process_viewers() {
 
 					data_block_pos = math::floordiv(state.local_position_voxels, data_block_size);
 					state.mesh_box = Box3i();
+					state.collision_box = Box3i();
 				}
 
 				state.data_box = Box3i::from_center_extents(
@@ -1419,85 +1653,86 @@ void VoxelTerrain::process_viewers() {
 			 ((get_stream().is_valid() && get_stream()->is_runnable()) ||
 			  (get_generator().is_valid() && get_generator()->is_runnable())));
 
+	_stats.time_detect_pair_us = profiling_clock.get_elapsed_microseconds();
+
 	// Find out which blocks need to appear and which need to be unloaded
 	{
 		ZN_PROFILE_SCOPE();
+		const ProfilingClock visual_clock;
+		const Box3i data_bounds = _data->get_bounds().downscaled(get_data_block_size());
 
 		for (size_t i = 0; i < _paired_viewers.size(); ++i) {
-			const PairedViewer &viewer = _paired_viewers[i];
+			PairedViewer &viewer = _paired_viewers[i];
+			const bool viewer_exists = VoxelEngine::get_singleton().viewer_exists(viewer.id);
+			if (viewer.budget_visual) {
+				if (viewer.state.mesh_box != viewer.prev_state.mesh_box || viewer.state.data_box != viewer.prev_state.data_box) {
+					const Ref<VoxelGenerator> generator = get_generator();
+					if (generator.is_valid() && viewer.state.data_box != viewer.prev_state.data_box) {
+						generator->process_viewer_diff(viewer.id, viewer.state.data_box, viewer.prev_state.data_box);
+					}
+					plan_visual_view_steps(viewer, data_bounds);
+				}
+				while ((can_load_blocks || !viewer_exists) && viewer.next_visual_step < viewer.visual_steps.size() &&
+						_stats.visual_view_steps < 12 &&
+						(_stats.visual_view_steps == 0 || visual_clock.get_elapsed_microseconds() < 1200)) {
+					apply_visual_view_step(viewer);
+					++_stats.visual_view_steps;
+				}
+				_stats.visual_view_pending_steps += viewer.visual_steps.size() - viewer.next_visual_step;
+				if (!viewer_exists && viewer.applied_visual_tiles.empty()) {
+					unpaired_viewer_indexes.push_back(i);
+				}
+				continue;
+			}
+			if (!viewer_exists) {
+				unpaired_viewer_indexes.push_back(i);
+			}
 
 			{
 				const Box3i &new_data_box = viewer.state.data_box;
 				const Box3i &prev_data_box = viewer.prev_state.data_box;
 
 				if (prev_data_box != new_data_box) {
+					const ProfilingClock clock;
 					process_viewer_data_box_change(viewer.id, prev_data_box, new_data_box, can_load_blocks);
+					_stats.time_detect_data_us += clock.get_elapsed_microseconds();
 				}
 			}
 
-			{
-				const Box3i &new_mesh_box = viewer.state.mesh_box;
-				const Box3i &prev_mesh_box = viewer.prev_state.mesh_box;
-
-				if (prev_mesh_box != new_mesh_box) {
-					ZN_PROFILE_SCOPE();
-
-					// TODO Any reason to unview old blocks before viewing new blocks?
-					// Because if a viewer is removed and another is added, it will reload the whole area even if their
-					// box is the same.
-
-					// Unview blocks that just fell out of range
-					prev_mesh_box.difference(new_mesh_box, [this, &viewer](Box3i out_of_range_box) {
-						out_of_range_box.for_each_cell([this, &viewer](Vector3i bpos) {
-							unview_mesh_block(
-									bpos, viewer.prev_state.requires_meshes, viewer.prev_state.requires_collisions
-							);
-						});
+			const auto update_view = [this](Box3i from, Box3i to, bool visual, bool collision, bool entering) {
+				if (from == to) {
+					return;
+				}
+				const ProfilingClock clock;
+				from.difference(to, [this, visual, collision, entering](Box3i box) {
+					box.for_each_cell([this, visual, collision, entering](Vector3i pos) {
+						if (entering) {
+							view_mesh_block(pos, visual, collision);
+						} else {
+							unview_mesh_block(pos, visual, collision);
+						}
 					});
-
-					// View blocks that just entered the range
-					new_mesh_box.difference(prev_mesh_box, [this, &viewer](Box3i box_to_load) {
-						box_to_load.for_each_cell([this, &viewer](Vector3i bpos) {
-							// Load or update block
-							view_mesh_block(bpos, viewer.state.requires_meshes, viewer.state.requires_collisions);
-						});
-					});
-				}
-
-				// Blocks that remained within range of the viewer may need some changes too if viewer flags were
-				// modified. This operates on a DISTINCT set of blocks than the one above.
-
-				if (viewer.state.requires_collisions != viewer.prev_state.requires_collisions) {
-					const Box3i box = new_mesh_box.clipped(prev_mesh_box);
-					if (viewer.state.requires_collisions) {
-						box.for_each_cell([this](Vector3i bpos) { //
-							view_mesh_block(bpos, false, true);
-						});
-
-					} else {
-						box.for_each_cell([this](Vector3i bpos) { //
-							unview_mesh_block(bpos, false, true);
-						});
-					}
-				}
-
-				if (viewer.state.requires_meshes != viewer.prev_state.requires_meshes) {
-					const Box3i box = new_mesh_box.clipped(prev_mesh_box);
-					if (viewer.state.requires_meshes) {
-						box.for_each_cell([this](Vector3i bpos) { //
-							view_mesh_block(bpos, true, false);
-						});
-
-					} else {
-						box.for_each_cell([this](Vector3i bpos) { //
-							unview_mesh_block(bpos, true, false);
-						});
-					}
-				}
+				});
+				(entering ? _stats.time_detect_mesh_view_us : _stats.time_detect_mesh_unview_us) +=
+						clock.get_elapsed_microseconds();
+			};
+			const PairedViewer::State &next = viewer.state;
+			const PairedViewer::State &prev = viewer.prev_state;
+			// Combined viewers keep the original one-pass fast path when both bounds match.
+			if (next.mesh_box == next.collision_box && prev.mesh_box == prev.collision_box) {
+				update_view(next.mesh_box, prev.mesh_box, true, true, true);
+				update_view(prev.mesh_box, next.mesh_box, true, true, false);
+			} else {
+				// Acquire new demand before dropping old demand when a block changes roles.
+				update_view(next.mesh_box, prev.mesh_box, true, false, true);
+				update_view(next.collision_box, prev.collision_box, false, true, true);
+				update_view(prev.mesh_box, next.mesh_box, true, false, false);
+				update_view(prev.collision_box, next.collision_box, false, true, false);
 			}
 		}
 	}
 
+	flush_mesh_block_exits();
 	_stats.time_detect_required_blocks = profiling_clock.restart();
 
 	// We no longer need unpaired viewers.
@@ -1506,7 +1741,9 @@ void VoxelTerrain::process_viewers() {
 		// itself
 		const size_t vi = unpaired_viewer_indexes[unpaired_viewer_indexes.size() - i - 1];
 		ZN_PRINT_VERBOSE(format("Unpairing viewer {} from VoxelTerrain", _paired_viewers[vi].id));
-		_paired_viewers[vi] = _paired_viewers.back();
+		if (vi != _paired_viewers.size() - 1) {
+			_paired_viewers[vi] = std::move(_paired_viewers.back());
+		}
 		_paired_viewers.pop_back();
 	}
 
@@ -1521,11 +1758,83 @@ void VoxelTerrain::process_viewers() {
 	_stats.time_request_blocks_to_load = profiling_clock.restart();
 }
 
+void VoxelTerrain::plan_visual_view_steps(PairedViewer &viewer, Box3i data_bounds) {
+	// Each tile commits independently. Replanning against the applied tiles drops
+	// unsent work when the player reverses direction, without touching applied references.
+	constexpr int tile_size = 4;
+	const Box3i desired = viewer.state.mesh_box;
+	const int factor = get_mesh_block_size() / get_data_block_size();
+	viewer.visual_steps.clear();
+	viewer.next_visual_step = 0;
+	if (!desired.is_empty()) {
+		desired.downscaled(tile_size).for_each_cell([&](Vector3i key) {
+			const Box3i mesh = Box3i(key * tile_size, Vector3iUtil::create(tile_size)).clipped(desired);
+			const Box3i data = mesh.scaled(factor).padded(1).clipped(data_bounds);
+			const auto old = viewer.applied_visual_tiles.find(key);
+			if (old == viewer.applied_visual_tiles.end() || old->second.mesh_box != mesh || old->second.data_box != data) {
+				viewer.visual_steps.push_back({ key, { mesh, data } });
+			}
+		});
+	}
+	for (const auto &old : viewer.applied_visual_tiles) {
+		if (desired.is_empty() || !Box3i(old.first * tile_size, Vector3iUtil::create(tile_size)).intersects(desired)) {
+			viewer.visual_steps.push_back({ old.first, {} });
+		}
+	}
+	const Vector3i center = math::floordiv(viewer.state.local_position_voxels, get_mesh_block_size() * tile_size);
+	std::sort(viewer.visual_steps.begin(), viewer.visual_steps.end(), [center](const auto &a, const auto &b) {
+		// Retire tiles that no longer intersect the target before acquiring whole
+		// new tiles. This bounds residency when a viewer repeatedly teleports.
+		if (a.tile.mesh_box.is_empty() != b.tile.mesh_box.is_empty()) {
+			return a.tile.mesh_box.is_empty();
+		}
+		return to_vec3(a.key - center).length_squared() < to_vec3(b.key - center).length_squared();
+	});
+}
+
+void VoxelTerrain::apply_visual_view_step(PairedViewer &viewer) {
+	const PairedViewer::VisualStep &step = viewer.visual_steps[viewer.next_visual_step++];
+	const auto it = viewer.applied_visual_tiles.find(step.key);
+	const PairedViewer::VisualTile old = it == viewer.applied_visual_tiles.end() ? PairedViewer::VisualTile{} : it->second;
+	const PairedViewer::VisualTile &next = step.tile;
+	const auto each_difference = [](Box3i from, Box3i to, auto action) {
+		if (!from.is_empty() && from != to) {
+			from.difference(to, action);
+		}
+	};
+	const ProfilingClock add_data_clock;
+	each_difference(next.data_box, old.data_box, [&](Box3i box) {
+		process_viewer_data_box_change(viewer.id, Box3i(), box, true, false);
+	});
+	_stats.time_detect_data_us += add_data_clock.get_elapsed_microseconds();
+	const ProfilingClock enter_clock;
+	each_difference(next.mesh_box, old.mesh_box, [this](Box3i box) {
+		box.for_each_cell([this](Vector3i pos) { view_mesh_block(pos, true, false); });
+	});
+	_stats.time_detect_mesh_view_us += enter_clock.get_elapsed_microseconds();
+	const ProfilingClock exit_clock;
+	each_difference(old.mesh_box, next.mesh_box, [this](Box3i box) {
+		box.for_each_cell([this](Vector3i pos) { unview_mesh_block(pos, true, false); });
+	});
+	_stats.time_detect_mesh_unview_us += exit_clock.get_elapsed_microseconds();
+	const ProfilingClock remove_data_clock;
+	each_difference(old.data_box, next.data_box, [&](Box3i box) {
+		process_viewer_data_box_change(viewer.id, box, Box3i(), false, false);
+	});
+	_stats.time_detect_data_us += remove_data_clock.get_elapsed_microseconds();
+	if (next.mesh_box.is_empty()) {
+		viewer.applied_visual_tiles.erase(step.key);
+	} else {
+		viewer.applied_visual_tiles[step.key] = next;
+	}
+}
+
 void VoxelTerrain::process_viewer_data_box_change(
 		const ViewerID viewer_id,
 		const Box3i prev_data_box,
 		const Box3i new_data_box,
-		const bool can_load_blocks
+		const bool can_load_blocks,
+		const bool notify_generator
 ) {
 	ZN_PROFILE_SCOPE();
 	ZN_ASSERT_RETURN(prev_data_box != new_data_box);
@@ -1534,7 +1843,7 @@ void VoxelTerrain::process_viewer_data_box_change(
 	static thread_local StdVector<Vector3i> tls_found_blocks_positions;
 
 	Ref<VoxelGenerator> generator = get_generator();
-	if (generator.is_valid()) {
+	if (notify_generator && generator.is_valid()) {
 		generator->process_viewer_diff(viewer_id, new_data_box, prev_data_box);
 	}
 
@@ -1587,7 +1896,7 @@ void VoxelTerrain::process_viewer_data_box_change(
 				if (loading_block_it == _loading_blocks.end()) {
 					ZN_PRINT_VERBOSE("Request to unview a loading block that was never requested");
 					// Not expected, but fine I guess
-					return;
+					continue;
 				}
 
 				LoadingBlock &loading_block = loading_block_it->second;
@@ -1638,6 +1947,7 @@ void VoxelTerrain::process_viewer_data_box_change(
 				if (loading_block_it == _loading_blocks.end()) {
 					// First viewer to request it
 					LoadingBlock new_loading_block;
+					new_loading_block.request_id = ++_next_load_request_id;
 					new_loading_block.viewers.add();
 
 					if (require_notifications) {
@@ -1676,6 +1986,14 @@ void VoxelTerrain::process_viewer_data_box_change(
 		// TODO viewers with varying flags during the game is not supported at the moment.
 		// They have to be re-created, which may cause world re-load...
 	}
+}
+
+void VoxelTerrain::apply_data_block_response_timed(VoxelEngine::BlockDataOutput &ob) {
+	const ProfilingClock clock;
+	apply_data_block_response(ob);
+	const uint64_t elapsed = clock.get_elapsed_microseconds();
+	_stats.time_apply_data_total_us += elapsed;
+	_stats.data_apply_max_result_us = math::max(_stats.data_apply_max_result_us, elapsed);
 }
 
 void VoxelTerrain::apply_data_block_response(VoxelEngine::BlockDataOutput &ob) {
@@ -1912,8 +2230,18 @@ void VoxelTerrain::process_meshing() {
 		task->mesh_block_position = mesh_block_pos;
 		task->lod_index = 0;
 		task->meshing_dependency = _meshing_dependency;
-		task->require_visual = mesh_block->mesh_viewers.get() > 0;
-		task->collision_hint = _generate_collisions && mesh_block->collision_viewers.get() > 0;
+		task->require_visual = mesh_block->mesh_viewers.get() > 0 && !mesh_block->visual_current;
+		task->collision_hint = _generate_collisions && mesh_block->collision_viewers.get() > 0 &&
+				!mesh_block->collision_payload_current;
+		if (!task->require_visual && !task->collision_hint) {
+			mesh_block->is_in_update_list = false;
+			ZN_DELETE(task);
+			continue;
+		}
+		task->fixed_terrain_revision = mesh_block->mesh_revision;
+		if (!task->require_visual && task->collision_hint) {
+			++_stats.collision_only_mesh_tasks_total;
+		}
 		task->data = _data;
 
 		// This iteration order is specifically chosen to match VoxelEngine and threaded access
@@ -1945,6 +2273,7 @@ void VoxelTerrain::process_meshing() {
 				volume_transform
 		);
 
+		mesh_block->pending_mesh_revision = task->fixed_terrain_revision;
 		scheduler.push_main_task(task);
 
 		mesh_block->is_in_update_list = false;
@@ -1960,53 +2289,87 @@ void VoxelTerrain::process_meshing() {
 	// String::num(_block_update_queue.size()));
 }
 
-void VoxelTerrain::apply_mesh_update(const VoxelEngine::BlockMeshOutput &ob) {
+void VoxelTerrain::apply_mesh_update(VoxelEngine::BlockMeshOutput &ob) {
 	ZN_PROFILE_SCOPE();
-	// print_line(String("DDD receive {0}").format(varray(ob.position.to_vec3())));
-
 	VoxelMeshBlockVT *block = _mesh_map.get_block(ob.position);
-	if (block == nullptr) {
-		// print_line("- no longer loaded");
-		// That block is no longer loaded, drop the result
+	if (block == nullptr || block->pending_mesh_revision != ob.fixed_terrain_revision) {
 		++_stats.dropped_block_meshs;
 		return;
 	}
-
-	if (ob.type == VoxelEngine::BlockMeshOutput::TYPE_DROPPED) {
-		// That block is loaded, but its meshing request was dropped.
-		// TODO Not sure what to do in this case, the code sending update queries has to be tweaked
-		ZN_PRINT_VERBOSE("Received a block mesh drop while we were still expecting it");
+	block->pending_mesh_revision = 0;
+	if (ob.type == VoxelEngine::BlockMeshOutput::TYPE_DROPPED || block->mesh_revision != ob.fixed_terrain_revision) {
 		++_stats.dropped_block_meshs;
+		try_schedule_mesh_update(*block);
 		return;
 	}
-
-	// There is a slim chance for some updates to come up just after setting the mesher to null. Avoids a crash.
 	if (_mesher.is_null()) {
-		++_stats.dropped_block_meshs;
 		return;
 	}
 
+	const bool wants_visual = block->mesh_viewers.get() > 0;
+	if (wants_visual && ob.visual_was_required) {
+		apply_visual_update(*block, ob);
+		block->visual_current = true;
+	}
+	if (_generate_collisions && block->collision_viewers.get() > 0 && ob.collision_was_required) {
+		block->collision_payload_current = true;
+		if (_collision_submission_budget_enabled) {
+			PendingCollision &pending = _pending_collisions[ob.position];
+			pending.revision = block->mesh_revision;
+			pending.queued_us = Time::get_singleton()->get_ticks_usec();
+			if (_mesher->is_generating_collision_surface() && ob.surfaces.collision_surface.submesh_vertex_end == -1) {
+				// Blocky colliders own their geometry. Keep rendering arrays out of the collision queue.
+				pending.surfaces.collision_surface = std::move(ob.surfaces.collision_surface);
+			} else {
+				pending.surfaces = std::move(ob.surfaces);
+			}
+		} else {
+			apply_collision(*block, ob.surfaces);
+		}
+	}
+	block->set_visible(wants_visual);
+	block->set_parent_visible(is_visible());
+	block->set_parent_transform(get_global_transform());
+	try_schedule_mesh_update(*block);
+
+	if (wants_visual && ob.visual_was_required && !block->visual_loaded) {
+		block->visual_loaded = true;
+		if (_visual_view_budget_enabled) {
+			const ProfilingClock clock;
+			emit_signal(StringName("visual_mesh_block_entered"), ob.position);
+			_stats.time_apply_enter_signal_total_us += clock.get_elapsed_microseconds();
+		}
+	}
+
+	if (!block->is_loaded && (block->visual_current || !wants_visual)) {
+		block->is_loaded = true;
+		const ProfilingClock clock;
+		emit_mesh_block_entered(ob.position);
+		_stats.time_apply_enter_signal_total_us += clock.get_elapsed_microseconds();
+	}
+}
+
+void VoxelTerrain::apply_visual_update(VoxelMeshBlockVT &block, VoxelEngine::BlockMeshOutput &ob) {
+	ProfilingClock component_clock;
 	Ref<ArrayMesh> mesh;
 	Ref<Mesh> shadow_occluder_mesh;
 	StdVector<uint16_t> material_indices;
-	if (ob.visual_was_required) {
-		if (ob.has_mesh_resource) {
-			// The mesh was already built as part of the threaded task
-			mesh = ob.mesh;
-			shadow_occluder_mesh = ob.shadow_occluder_mesh;
-			// It can be empty
-			material_indices = std::move(ob.mesh_material_indices);
-		} else {
-			// Can't build meshes in threads, do it here
-			material_indices.clear();
-			mesh = build_mesh(
-					to_span_const(ob.surfaces.surfaces),
-					ob.surfaces.primitive_type,
-					ob.surfaces.mesh_flags,
-					material_indices
-			);
-			shadow_occluder_mesh = build_mesh(ob.surfaces.shadow_occluder);
-		}
+	if (ob.has_mesh_resource) {
+		// The mesh was already built as part of the threaded task
+		mesh = ob.mesh;
+		shadow_occluder_mesh = ob.shadow_occluder_mesh;
+		// It can be empty
+		material_indices = std::move(ob.mesh_material_indices);
+	} else {
+		// Can't build meshes in threads, do it here
+		material_indices.clear();
+		mesh = build_mesh(
+				to_span_const(ob.surfaces.surfaces),
+				ob.surfaces.primitive_type,
+				ob.surfaces.mesh_flags,
+				material_indices
+		);
+		shadow_occluder_mesh = build_mesh(ob.surfaces.shadow_occluder);
 	}
 	if (mesh.is_valid()) {
 		const unsigned int surface_count = mesh->get_surface_count();
@@ -2017,7 +2380,7 @@ void VoxelTerrain::apply_mesh_update(const VoxelEngine::BlockMeshOutput &ob) {
 		}
 	}
 
-	if (mesh.is_null() && block->has_mesh()) {
+	if (mesh.is_null() && block.has_mesh()) {
 		// No surface anymore in this block
 #ifdef VOXEL_ENABLE_INSTANCER
 		if (_instancer != nullptr) {
@@ -2025,7 +2388,7 @@ void VoxelTerrain::apply_mesh_update(const VoxelEngine::BlockMeshOutput &ob) {
 		}
 #endif
 	}
-	if (ob.surfaces.surfaces.size() > 0 && mesh.is_valid() && !block->has_mesh()) {
+	if (ob.surfaces.surfaces.size() > 0 && mesh.is_valid() && !block.has_mesh()) {
 		// TODO The mesh could come from an edited region!
 		// We would have to know if specific voxels got edited, or different from the generator
 		// TODO Support multi-surfaces in VoxelInstancer
@@ -2048,7 +2411,7 @@ void VoxelTerrain::apply_mesh_update(const VoxelEngine::BlockMeshOutput &ob) {
 			: RenderingServerEnums::SHADOW_CASTING_SETTING_SHADOWS_ONLY;
 #endif
 
-	block->set_mesh(
+	block.set_mesh(
 			mesh,
 			get_gi_mode(),
 			static_cast<RenderingServerEnums::ShadowCastingSetting>(get_shadow_casting()),
@@ -2061,42 +2424,117 @@ void VoxelTerrain::apply_mesh_update(const VoxelEngine::BlockMeshOutput &ob) {
 	);
 
 	if (_material_override.is_valid()) {
-		block->set_material_override(_material_override);
+		block.set_material_override(_material_override);
 	}
 
-	const bool gen_collisions = _generate_collisions && block->collision_viewers.get() > 0;
-	if (gen_collisions) {
-		Ref<Shape3D> collision_shape = make_collision_shape_from_mesher_output(ob.surfaces, **_mesher);
+	_stats.time_apply_mesh_visual_total_us += component_clock.get_elapsed_microseconds();
+}
 
-		bool debug_collisions = false;
-		if (is_inside_tree()) {
-			const SceneTree *scene_tree = get_tree();
+void VoxelTerrain::apply_collision(VoxelMeshBlockVT &block, const VoxelMesher::Output &surfaces) {
+	const ProfilingClock clock;
+	zylann::godot::CollisionShapeBuildTimings timings;
+	Ref<Shape3D> shape = make_collision_shape_from_mesher_output(surfaces, **_mesher, &timings);
+	_stats.time_prepare_collision_faces_total_us += timings.prepare_faces_us;
+	_stats.time_create_collision_resource_total_us += timings.create_resource_us;
+	if (shape.is_valid()) {
+		_stats.collision_surface_triangles_applied_total += surfaces.collision_surface.indices.size() / 3;
+	}
+
+	const ProfilingClock attach_clock;
+	bool debug_collisions = false;
+	if (is_inside_tree()) {
+		const SceneTree *scene_tree = get_tree();
 #if DEBUG_ENABLED
-			if (collision_shape.is_valid()) {
-				const Color debug_color = zylann::godot::get_shape_3d_default_color(*scene_tree);
-				zylann::godot::set_shape_3d_debug_color(**collision_shape, debug_color);
-			}
-#endif
-			debug_collisions = scene_tree->is_debugging_collisions_hint();
+		if (shape.is_valid()) {
+			zylann::godot::set_shape_3d_debug_color(**shape, zylann::godot::get_shape_3d_default_color(*scene_tree));
 		}
-
-		block->set_collision_shape(collision_shape, debug_collisions, this, _collision_margin);
-
-		block->set_collision_layer(_collision_layer);
-		block->set_collision_mask(_collision_mask);
+#endif
+		debug_collisions = scene_tree->is_debugging_collisions_hint();
 	}
+	const bool releasing = shape.is_null() && block.has_collision_shape();
+	block.set_collision_shape(shape, debug_collisions, this, _collision_margin);
+	block.set_collision_layer(_collision_layer);
+	block.set_collision_mask(_collision_mask);
+	block.set_collision_enabled(true);
+	block.set_parent_transform(get_global_transform());
+	block.collision_ready = true;
+	block.collision_edit_priority = false;
+	if (releasing) {
+		_stats.time_release_collision_total_us += attach_clock.get_elapsed_microseconds();
+	} else {
+		_stats.time_attach_collision_total_us += attach_clock.get_elapsed_microseconds();
+	}
+	const uint64_t elapsed = clock.get_elapsed_microseconds();
+	_stats.time_apply_mesh_collision_total_us += elapsed;
+	_stats.collision_commit_max_us = math::max(_stats.collision_commit_max_us, elapsed);
+	++_stats.collision_commits_total;
+}
 
-	block->set_visible(block->mesh_viewers.get() > 0);
-	block->set_collision_enabled(gen_collisions);
-	block->set_parent_visible(is_visible());
-	block->set_parent_transform(get_global_transform());
-	// TODO We don't set MESH_UP_TO_DATE anywhere, but it seems to work?
-	// Can't set the state because there could be more than one update in progress. Perhaps it needs refactoring.
-	// block->set_mesh_state(VoxelMeshBlockVT::MESH_UP_TO_DATE);
+void VoxelTerrain::process_collision_queue(uint64_t budget_us) {
+	if (!is_inside_tree() || get_world_3d().is_null() || _mesher.is_null()) {
+		return;
+	}
+	const ProfilingClock clock;
+	const uint64_t now = clock.time_before;
+	const int mesh_size = get_mesh_block_size();
+	const Transform3D world_to_local = get_global_transform().affine_inverse();
+	struct Candidate {
+		Vector3i position;
+		int band;
+		float distance_squared;
+		uint64_t queued_us;
+	};
+	// One ordering pass per frame, with a bounded number of outstanding candidates (one per viewed block).
+	StdVector<Vector3> centers;
+	VoxelEngine::get_singleton().for_each_viewer([&](ViewerID, const VoxelEngine::Viewer &viewer) {
+		if (viewer.require_collisions) {
+			centers.push_back(world_to_local.xform(viewer.world_position) / mesh_size);
+		}
+	});
+	StdVector<Candidate> order;
+	order.reserve(_pending_collisions.size());
+	_stats.collision_oldest_pending_us = 0;
+	for (const auto &entry : _pending_collisions) {
+		const VoxelMeshBlockVT *block = _mesh_map.get_block(entry.first);
+		if (block == nullptr || block->mesh_revision != entry.second.revision || block->collision_viewers.get() == 0) {
+			order.push_back({ entry.first, 3, 0.f, entry.second.queued_us });
+			continue;
+		}
+		const Vector3 block_center = to_vec3(entry.first) + Vector3(0.5, 0.5, 0.5);
+		float distance_squared = std::numeric_limits<float>::max();
+		for (const Vector3 center : centers) {
+			distance_squared = math::min(distance_squared, float(center.distance_squared_to(block_center)));
+		}
+		_stats.collision_oldest_pending_us = math::max(_stats.collision_oldest_pending_us, now - entry.second.queued_us);
+		// Protect the viewer's immediate neighborhood first, then edits, then background collisions.
+		const int band = distance_squared < 6.25f ? 0 : (block->collision_edit_priority ? 1 : 2);
+		order.push_back({ entry.first, band, distance_squared, entry.second.queued_us });
+	}
+	std::sort(order.begin(), order.end(), [](const Candidate &a, const Candidate &b) {
+		if (a.band != b.band) {
+			return a.band < b.band;
+		}
+		if (a.distance_squared != b.distance_squared) {
+			return a.distance_squared < b.distance_squared;
+		}
+		return a.queued_us < b.queued_us;
+	});
+	_stats.time_prioritize_collisions_total_us += clock.get_elapsed_microseconds();
 
-	if (block->is_loaded == false) {
-		block->is_loaded = true;
-		emit_mesh_block_entered(ob.position);
+	bool committed = false;
+	for (const Candidate &candidate : order) {
+		if (committed && clock.get_elapsed_microseconds() >= budget_us) {
+			break;
+		}
+		const auto it = _pending_collisions.find(candidate.position);
+		VoxelMeshBlockVT *block = _mesh_map.get_block(candidate.position);
+		if (_generate_collisions && block != nullptr && block->mesh_revision == it->second.revision &&
+				block->collision_viewers.get() > 0) {
+			_stats.collision_wait_max_us = math::max(_stats.collision_wait_max_us, now - it->second.queued_us);
+			apply_collision(*block, it->second.surfaces);
+			committed = true;
+		}
+		_pending_collisions.erase(it);
 	}
 }
 
@@ -2359,6 +2797,23 @@ AABB VoxelTerrain::_b_get_bounds() const {
 	return AABB(b.position, b.size);
 }
 
+Variant VoxelTerrain::_b_collect_loaded_block_types(
+		Vector3i p_block, PackedInt32Array p_types, int p_ignore_if_unedited
+) const {
+	ERR_FAIL_COND_V(p_types.is_empty() || p_types.size() > 16, PackedInt32Array());
+	StdVector<int32_t> cells;
+	const Span<const int32_t> types(p_types.ptr(), p_types.size());
+	if (!_data->try_collect_loaded_block_types(p_block, types, p_ignore_if_unedited, cells)) {
+		return Variant();
+	}
+	PackedInt32Array result;
+	result.resize(cells.size());
+	if (!cells.empty()) {
+		std::copy(cells.begin(), cells.end(), result.ptrw());
+	}
+	return result;
+}
+
 bool VoxelTerrain::_b_try_set_block_data(Vector3i position, Ref<godot::VoxelBuffer> voxel_data) {
 	ERR_FAIL_COND_V(voxel_data.is_null(), false);
 	std::shared_ptr<VoxelBuffer> buffer = voxel_data->get_buffer_shared();
@@ -2406,7 +2861,30 @@ bool VoxelTerrain::_b_is_area_meshed(AABB aabb) const {
 	return is_area_meshed(Box3i(aabb.position, aabb.size));
 }
 
+bool VoxelTerrain::_b_is_area_visual_meshed(AABB aabb) const {
+	const Box3i mesh_box = Box3i(aabb.position, aabb.size).downscaled(get_mesh_block_size());
+	return !mesh_box.is_empty() && mesh_box.all_cells_match([this](Vector3i pos) {
+		const VoxelMeshBlockVT *block = _mesh_map.get_block(pos);
+		return block != nullptr && block->visual_loaded;
+	});
+}
+
+bool VoxelTerrain::_b_is_area_collision_ready(AABB aabb) const {
+	const Box3i box = Box3i(math::floor_to_int(aabb.position),
+			math::ceil_to_int(aabb.position + aabb.size) - math::floor_to_int(aabb.position));
+	return _generate_collisions && !box.is_empty() && box.downscaled(get_mesh_block_size()).all_cells_match([this](Vector3i pos) {
+		const VoxelMeshBlockVT *block = _mesh_map.get_block(pos);
+		return block != nullptr && block->collision_ready;
+	});
+}
+
 void VoxelTerrain::_bind_methods() {
+	ClassDB::bind_method(D_METHOD("set_data_block_apply_budget_enabled", "enabled"),
+			&VoxelTerrain::set_data_block_apply_budget_enabled);
+	ClassDB::bind_method(D_METHOD("is_data_block_apply_budget_enabled"),
+			&VoxelTerrain::is_data_block_apply_budget_enabled);
+	ClassDB::bind_method(D_METHOD("set_visual_view_budget_enabled", "enabled"), &VoxelTerrain::set_visual_view_budget_enabled);
+	ClassDB::bind_method(D_METHOD("is_visual_view_budget_enabled"), &VoxelTerrain::is_visual_view_budget_enabled);
 	using Self = VoxelTerrain;
 
 	ClassDB::bind_method(D_METHOD("set_material_override", "material"), &Self::set_material_override);
@@ -2462,6 +2940,11 @@ void VoxelTerrain::_bind_methods() {
 	ClassDB::bind_method(D_METHOD("get_bounds"), &Self::_b_get_bounds);
 
 	ClassDB::bind_method(D_METHOD("try_set_block_data", "position", "voxels"), &Self::_b_try_set_block_data);
+	ClassDB::bind_method(
+			D_METHOD("collect_loaded_block_types", "block", "types", "ignore_if_unedited"),
+			&Self::_b_collect_loaded_block_types,
+			DEFVAL(-1)
+	);
 
 	ClassDB::bind_method(
 			D_METHOD("get_viewer_network_peer_ids_in_area", "area_origin", "area_size"),
@@ -2470,6 +2953,12 @@ void VoxelTerrain::_bind_methods() {
 
 	ClassDB::bind_method(D_METHOD("has_data_block", "block_position"), &Self::has_data_block);
 	ClassDB::bind_method(D_METHOD("is_area_meshed", "area_in_voxels"), &Self::_b_is_area_meshed);
+	ClassDB::bind_method(D_METHOD("is_area_visual_meshed", "area_in_voxels"), &Self::_b_is_area_visual_meshed);
+	ClassDB::bind_method(D_METHOD("is_area_collision_ready", "area_in_voxels"), &Self::_b_is_area_collision_ready);
+	ClassDB::bind_method(D_METHOD("set_collision_view_distance", "distance"), &Self::set_collision_view_distance);
+	ClassDB::bind_method(D_METHOD("get_collision_view_distance"), &Self::get_collision_view_distance);
+	ClassDB::bind_method(D_METHOD("set_collision_submission_budget_enabled", "enabled"), &Self::set_collision_submission_budget_enabled);
+	ClassDB::bind_method(D_METHOD("is_collision_submission_budget_enabled"), &Self::is_collision_submission_budget_enabled);
 
 	ClassDB::bind_method(D_METHOD("debug_set_draw_enabled", "enabled"), &Self::debug_set_draw_enabled);
 	ClassDB::bind_method(D_METHOD("debug_is_draw_enabled"), &Self::debug_is_draw_enabled);
@@ -2588,6 +3077,9 @@ void VoxelTerrain::_bind_methods() {
 
 	ADD_SIGNAL(MethodInfo("mesh_block_entered", PropertyInfo(Variant::VECTOR3I, "position")));
 	ADD_SIGNAL(MethodInfo("mesh_block_exited", PropertyInfo(Variant::VECTOR3I, "position")));
+	ADD_SIGNAL(MethodInfo("mesh_blocks_exited", PropertyInfo(Variant::ARRAY, "positions")));
+	ADD_SIGNAL(MethodInfo("visual_mesh_block_entered", PropertyInfo(Variant::VECTOR3I, "position")));
+	ADD_SIGNAL(MethodInfo("visual_mesh_blocks_exited", PropertyInfo(Variant::ARRAY, "positions")));
 }
 
 } // namespace zylann::voxel

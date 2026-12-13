@@ -8,9 +8,22 @@
 	<tutorials>
 	</tutorials>
 	<methods>
+		<method name="get_saved_voxel_block_positions">
+			<return type="Variant" />
+			<description>
+				Returns an Array of Vector3i coordinates of committed LOD 0 voxel blocks. Reads the database keys with SQLite transaction visibility, including committed WAL entries. Instance-only rows are omitted. Returns null on a database error.
+			</description>
+		</method>
 		<method name="is_key_cache_enabled" qualifiers="const">
 			<return type="bool" />
 			<description>
+			</description>
+		</method>
+		<method name="load_voxel_blocks_at">
+			<return type="Variant" />
+			<param index="0" name="positions" type="Vector3i[]" />
+			<description>
+				Loads a batch of up to 512 LOD 0 blocks with one stream call. Returns a Dictionary from coordinates to VoxelBuffers. Missing positions are omitted. Returns null on a read or decode error.
 			</description>
 		</method>
 		<method name="set_key_cache_enabled">

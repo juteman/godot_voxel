@@ -1,18 +1,39 @@
 #include "concave_polygon_shape_3d.h"
 #include "../../math/conv.h"
 #include "../../profiling.h"
+#include "time.h"
 #include "../core/packed_arrays.h"
 #include "collision_shape_3d.h"
 #include "mesh.h"
 
 namespace zylann::godot {
 
-Ref<ConcavePolygonShape3D> create_concave_polygon_shape(const Span<const Array> surfaces) {
+namespace {
+Ref<ConcavePolygonShape3D> create_shape(const PackedVector3Array &faces, CollisionShapeBuildTimings *timings, uint64_t started) {
+	const uint64_t resource_started = timings != nullptr ? Time::get_singleton()->get_ticks_usec() : 0;
+	Ref<ConcavePolygonShape3D> shape;
+	{
+		ZN_PROFILE_SCOPE_NAMED("Godot shape");
+		shape.instantiate();
+		shape->set_faces(faces);
+	}
+	if (timings != nullptr) {
+		timings->prepare_faces_us = resource_started - started;
+		timings->create_resource_us = Time::get_singleton()->get_ticks_usec() - resource_started;
+	}
+	return shape;
+}
+} // namespace
+
+Ref<ConcavePolygonShape3D> create_concave_polygon_shape(
+		const Span<const Array> surfaces, CollisionShapeBuildTimings *timings
+) {
 	// Faster version of Mesh::create_trimesh_shape(), because `create_trimesh_shape` creates a Trimesh internally along
 	// the way, which is super slow
 	// See https://github.com/Zylann/godot_voxel/issues/54
 
 	ZN_PROFILE_SCOPE();
+	const uint64_t started = timings != nullptr ? Time::get_singleton()->get_ticks_usec() : 0;
 
 	PackedVector3Array face_points;
 	int face_points_size = 0;
@@ -72,13 +93,7 @@ Ref<ConcavePolygonShape3D> create_concave_polygon_shape(const Span<const Array> 
 		face_points_offset += indices.size();
 	}
 
-	Ref<ConcavePolygonShape3D> shape;
-	{
-		ZN_PROFILE_SCOPE_NAMED("Godot shape");
-		shape.instantiate();
-		shape->set_faces(face_points);
-	}
-	return shape;
+	return create_shape(face_points, timings, started);
 }
 
 PackedVector3Array deindex_mesh_to_packed_vector3_array(
@@ -121,9 +136,11 @@ PackedVector3Array deindex_mesh_to_packed_vector3_array(
 
 Ref<ConcavePolygonShape3D> create_concave_polygon_shape(
 		const Span<const Vector3f> positions,
-		const Span<const int> indices
+		const Span<const int> indices,
+		CollisionShapeBuildTimings *timings
 ) {
 	ZN_PROFILE_SCOPE();
+	const uint64_t started = timings != nullptr ? Time::get_singleton()->get_ticks_usec() : 0;
 
 	if (indices.size() < 3) {
 		return Ref<ConcavePolygonShape3D>();
@@ -135,22 +152,18 @@ Ref<ConcavePolygonShape3D> create_concave_polygon_shape(
 
 	const PackedVector3Array face_points = deindex_mesh_to_packed_vector3_array(positions, indices);
 
-	Ref<ConcavePolygonShape3D> shape;
-	{
-		ZN_PROFILE_SCOPE_NAMED("Godot shape");
-		shape.instantiate();
-		shape->set_faces(face_points);
-	}
-	return shape;
+	return create_shape(face_points, timings, started);
 }
 
 // This variant may use a lower index count so a subset of the mesh is used to create the collision shape.
 Ref<ConcavePolygonShape3D> create_concave_polygon_shape(
 		const Array &surface_arrays,
 		const unsigned int vertex_count,
-		const unsigned int index_count
+		const unsigned int index_count,
+		CollisionShapeBuildTimings *timings
 ) {
 	ZN_PROFILE_SCOPE();
+	const uint64_t started = timings != nullptr ? Time::get_singleton()->get_ticks_usec() : 0;
 
 	Ref<ConcavePolygonShape3D> shape;
 
@@ -179,12 +192,7 @@ Ref<ConcavePolygonShape3D> create_concave_polygon_shape(
 			to_span(indices).sub(0, index_count)
 	);
 
-	{
-		ZN_PROFILE_SCOPE_NAMED("Godot shape");
-		shape.instantiate();
-		shape->set_faces(face_points);
-	}
-	return shape;
+	return create_shape(face_points, timings, started);
 }
 
 } // namespace zylann::godot

@@ -1305,6 +1305,64 @@ std::shared_ptr<VoxelBuffer> VoxelData::try_get_block_voxels(Vector3i bpos) {
 	return nullptr;
 }
 
+bool VoxelData::try_collect_loaded_block_types(
+		Vector3i p_block, Span<const int32_t> p_types, int32_t p_ignore_if_unedited, StdVector<int32_t> &r_cells
+) const {
+	const Lod &lod = _lods[0];
+	const BoxBounds3i bounds = BoxBounds3i::from_position(p_block);
+	if (!lod.spatial_lock.try_lock_read(bounds)) {
+		return false;
+	}
+	if (!lod.map_lock.read_try_lock()) {
+		lod.spatial_lock.unlock_read(bounds);
+		return false;
+	}
+	const VoxelDataBlock *block = lod.map.get_block(p_block);
+	const std::shared_ptr<const VoxelBuffer> voxels = block && block->has_voxels() ?
+			block->get_voxels_shared() : nullptr;
+	const int32_t ignored_type = block && !block->is_edited() ? p_ignore_if_unedited : -1;
+	lod.map_lock.read_unlock();
+
+	if (voxels) {
+		const Vector3i size = voxels->get_size();
+		const auto matches = [&](uint64_t p_type) {
+			for (const int32_t type : p_types) {
+				if (type >= 0 && type != ignored_type && uint64_t(type) == p_type) {
+					return true;
+				}
+			}
+			return false;
+		};
+		const unsigned int channel = VoxelBuffer::CHANNEL_TYPE;
+		if (voxels->get_channel_compression(channel) == VoxelBuffer::COMPRESSION_UNIFORM) {
+			const uint64_t type = voxels->get_voxel(0, 0, 0, channel);
+			if (matches(type)) {
+				const int32_t count = size.x * size.y * size.z;
+				r_cells.resize(2 * count);
+				for (int32_t i = 0; i < count; ++i) {
+					r_cells[2 * i] = i;
+					r_cells[2 * i + 1] = static_cast<int32_t>(type);
+				}
+			}
+		} else {
+			int32_t index = 0;
+			for (int z = 0; z < size.z; ++z) {
+				for (int y = 0; y < size.y; ++y) {
+					for (int x = 0; x < size.x; ++x, ++index) {
+						const uint64_t type = voxels->get_voxel(x, y, z, channel);
+						if (matches(type)) {
+							r_cells.push_back(index);
+							r_cells.push_back(static_cast<int32_t>(type));
+						}
+					}
+				}
+			}
+		}
+	}
+	lod.spatial_lock.unlock_read(bounds);
+	return true;
+}
+
 void VoxelData::set_voxel_metadata(const Vector3i pos, const Variant &meta) {
 	Lod &lod = _lods[0];
 

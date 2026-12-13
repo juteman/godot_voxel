@@ -124,6 +124,7 @@ struct BakedModel {
 	bool is_random_tickable;
 	bool is_transparent;
 	bool cutout_sides_enabled = false;
+	bool has_unit_cube_geometry = false;
 	uint8_t fluid_index = NULL_FLUID_INDEX;
 	uint8_t fluid_level;
 	bool lod_skirts;
@@ -135,6 +136,7 @@ struct BakedModel {
 	inline void clear() {
 		model.clear();
 		empty = true;
+		has_unit_cube_geometry = false;
 	}
 };
 

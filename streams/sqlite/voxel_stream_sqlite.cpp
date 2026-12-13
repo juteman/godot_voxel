@@ -4,6 +4,7 @@
 #include "../../util/profiling.h"
 #include "../../util/string/format.h"
 #include "../../util/string/std_string.h"
+#include "../../storage/voxel_buffer_gd.h"
 #include "../compressed_data.h"
 #include "connection.h"
 
@@ -219,11 +220,13 @@ void VoxelStreamSQLite::load_voxel_blocks(Span<VoxelStream::VoxelQueryData> p_bl
 
 		StdVector<uint8_t> &temp_block_data = get_tls_temp_block_data();
 
-		const ResultCode res = con->load_block(loc, temp_block_data, sqlite::Connection::VOXELS);
+		ResultCode res = con->load_block(loc, temp_block_data, sqlite::Connection::VOXELS);
 
 		if (res == RESULT_BLOCK_FOUND) {
 			// TODO Not sure if we should actually expect non-null. There can be legit not found blocks.
-			BlockSerializer::decompress_and_deserialize(to_span_const(temp_block_data), q.voxel_buffer);
+			if (!BlockSerializer::decompress_and_deserialize(to_span_const(temp_block_data), q.voxel_buffer)) {
+				res = RESULT_ERROR;
+			}
 		}
 
 		q.result = res;
@@ -754,9 +757,56 @@ bool VoxelStreamSQLite::copy_blocks_to_other_sqlite_stream(Ref<VoxelStreamSQLite
 	return success;
 }
 
+Variant VoxelStreamSQLite::_b_get_saved_voxel_block_positions() {
+	const ConnectionResult result = get_connection();
+	if (result.code != ConnectionResult::SUCCESS) {
+		return Variant();
+	}
+	ScopeRecycle scope(this, result.connection);
+	TypedArray<Vector3i> positions;
+	const bool success = result.connection->load_all_block_keys(
+			&positions,
+			[](void *context, BlockLocation location) {
+				if (location.lod == 0) {
+					static_cast<TypedArray<Vector3i> *>(context)->push_back(location.position);
+				}
+			},
+			true
+	);
+	return success ? Variant(positions) : Variant();
+}
+
+Variant VoxelStreamSQLite::_b_load_voxel_blocks_at(const TypedArray<Vector3i> &positions) {
+	ERR_FAIL_COND_V(positions.size() > 512, Variant());
+	StdVector<Ref<godot::VoxelBuffer>> buffers;
+	StdVector<VoxelQueryData> queries;
+	buffers.resize(positions.size());
+	queries.reserve(positions.size());
+	for (int i = 0; i < positions.size(); ++i) {
+		buffers[i].instantiate();
+		queries.push_back({ buffers[i]->get_buffer(), positions[i], 0, RESULT_ERROR });
+	}
+	if (!queries.empty()) {
+		load_voxel_blocks(to_span(queries));
+	}
+	Dictionary blocks;
+	for (unsigned int i = 0; i < queries.size(); ++i) {
+		const VoxelQueryData &query = queries[i];
+		if (query.result == RESULT_ERROR) {
+			return Variant();
+		}
+		if (query.result == RESULT_BLOCK_FOUND) {
+			blocks[query.position_in_blocks] = buffers[i];
+		}
+	}
+	return blocks;
+}
+
 void VoxelStreamSQLite::_bind_methods() {
 	ClassDB::bind_method(D_METHOD("set_database_path", "path"), &VoxelStreamSQLite::set_database_path);
 	ClassDB::bind_method(D_METHOD("get_database_path"), &VoxelStreamSQLite::get_database_path);
+	ClassDB::bind_method(D_METHOD("get_saved_voxel_block_positions"), &VoxelStreamSQLite::_b_get_saved_voxel_block_positions);
+	ClassDB::bind_method(D_METHOD("load_voxel_blocks_at", "positions"), &VoxelStreamSQLite::_b_load_voxel_blocks_at);
 
 	ClassDB::bind_method(D_METHOD("set_key_cache_enabled", "enabled"), &VoxelStreamSQLite::set_key_cache_enabled);
 	ClassDB::bind_method(D_METHOD("is_key_cache_enabled"), &VoxelStreamSQLite::is_key_cache_enabled);

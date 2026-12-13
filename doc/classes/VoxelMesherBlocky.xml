@@ -24,6 +24,9 @@
 		</method>
 	</methods>
 	<members>
+		<member name="collision_face_merging_enabled" type="bool" setter="set_collision_face_merging_enabled" getter="is_collision_face_merging_enabled" default="true">
+			Reduces collision triangles on coplanar unit cube faces exposed to air while preserving unit edges around merged patches. Applies to collision meshes built after this setting changes.
+		</member>
 		<member name="library" type="VoxelBlockyLibraryBase" setter="set_library" getter="get_library">
 			Library of models that will be used by this mesher. If you are using a mesher without a terrain, make sure you call [method VoxelBlockyLibraryBase.bake] before building meshes, otherwise results will be empty or out-of-date.
 		</member>

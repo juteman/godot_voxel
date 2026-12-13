@@ -11,6 +11,7 @@
 #include "../../util/containers/container_funcs.h"
 #include "../../util/godot/core/string.h"
 #include "../../util/profiling.h"
+#include "blocky_collision_faces.h"
 #include "blocky_fluids_meshing_impl.h"
 #include "blocky_lod_skirts.h"
 #include "blocky_shadow_occluders.h"
@@ -42,12 +43,14 @@ template <typename Type_T>
 void generate_mesh(
 		StdVector<VoxelMesherBlocky::Arrays> &out_arrays_per_material,
 		VoxelMesher::Output::CollisionSurface *collision_surface,
+		CollisionFaces *collision_faces,
 		const Span<const Type_T> type_buffer,
 		const Vector3i block_size,
 		const BakedLibrary &library,
 		const bool bake_occlusion,
 		const float baked_occlusion_darkness,
-		const TintSampler tint_sampler
+		const TintSampler tint_sampler,
+		bool visual
 ) {
 	// TODO Optimization: not sure if this mandates a template function. There is so much more happening in this
 	// function other than reading voxels, although reading is on the hottest path. It needs to be profiled. If
@@ -201,7 +204,7 @@ void generate_mesh(
 					model_surface_count = 1;
 				}
 
-				const Color modulate_color = voxel.color * tint_sampler.evaluate(Vector3i(x, y, z));
+				const Color modulate_color = visual ? voxel.color * tint_sampler.evaluate(Vector3i(x, y, z)) : Color();
 
 				// Sides
 				for (unsigned int side = 0; side < Cube::SIDE_COUNT; ++side) {
@@ -283,108 +286,123 @@ void generate_mesh(
 					for (unsigned int surface_index = 0; surface_index < model_surface_count; ++surface_index) {
 						const BakedModel::Surface &surface = model_surfaces[surface_index];
 
-						VoxelMesherBlocky::Arrays &arrays = out_arrays_per_material[surface.material_id];
-
-						ZN_ASSERT(surface.material_id < index_offsets.size());
-						int &index_offset = index_offsets[surface.material_id];
-
 						const BakedModel::SideSurface &side_surface = (*side_surfaces)[surface_index];
 
 						const StdVector<Vector3f> &side_positions = side_surface.positions;
 						const unsigned int vertex_count = side_surface.positions.size();
 
-						const StdVector<Vector2f> &side_uvs = side_surface.uvs;
-						const StdVector<float> &side_tangents = side_surface.tangents;
-
-						// Append vertices of the faces in one go, don't use push_back
-
-						{
-							const int append_index = arrays.positions.size();
-							arrays.positions.resize(arrays.positions.size() + vertex_count);
-							Vector3f *w = arrays.positions.data() + append_index;
-							for (unsigned int i = 0; i < vertex_count; ++i) {
-								w[i] = side_positions[i] + pos;
-							}
-						}
-
-						{
-							const int append_index = arrays.uvs.size();
-							arrays.uvs.resize(arrays.uvs.size() + vertex_count);
-							memcpy(arrays.uvs.data() + append_index, side_uvs.data(), vertex_count * sizeof(Vector2f));
-						}
-
-						if (side_tangents.size() > 0) {
-							const int append_index = arrays.tangents.size();
-							arrays.tangents.resize(arrays.tangents.size() + vertex_count * 4);
-							memcpy(arrays.tangents.data() + append_index,
-								   side_tangents.data(),
-								   (vertex_count * 4) * sizeof(float));
-						}
-
-						{
-							const int append_index = arrays.normals.size();
-							arrays.normals.resize(arrays.normals.size() + vertex_count);
-							Vector3f *w = arrays.normals.data() + append_index;
-							for (unsigned int i = 0; i < vertex_count; ++i) {
-								w[i] = to_vec3f(Cube::g_side_normals[side]);
-							}
-						}
-
-						{
-							const int append_index = arrays.colors.size();
-							arrays.colors.resize(arrays.colors.size() + vertex_count);
-							Color *w = arrays.colors.data() + append_index;
-
-							if (bake_occlusion) {
-								for (unsigned int i = 0; i < vertex_count; ++i) {
-									const Vector3f vertex_pos = side_positions[i];
-
-									// General purpose occlusion colouring.
-									// TODO Optimize for cubes
-									// TODO Fix occlusion inconsistency caused by triangles orientation? Not sure if
-									// worth it
-									float shade = 0;
-									for (unsigned int j = 0; j < 4; ++j) {
-										unsigned int corner = Cube::g_side_corners[side][j];
-										if (shaded_corner[corner] != 0) {
-											float s = baked_occlusion_darkness *
-													static_cast<float>(shaded_corner[corner]);
-											// float k = 1.f - Cube::g_corner_position[corner].distance_to(v);
-											float k = 1.f -
-													math::distance_squared(Cube::g_corner_position[corner], vertex_pos);
-											if (k < 0.0) {
-												k = 0.0;
-											}
-											s *= k;
-											if (s > shade) {
-												shade = s;
-											}
-										}
-									}
-									const float gs = 1.0 - shade;
-									w[i] = Color(gs, gs, gs) * modulate_color;
-								}
-
-							} else {
-								for (unsigned int i = 0; i < vertex_count; ++i) {
-									w[i] = modulate_color;
-								}
-							}
-						}
-
 						const StdVector<int> &side_indices = side_surface.indices;
 						const unsigned int index_count = side_indices.size();
 
-						{
-							int i = arrays.indices.size();
-							arrays.indices.resize(arrays.indices.size() + index_count);
-							int *w = arrays.indices.data();
-							for (unsigned int j = 0; j < index_count; ++j) {
-								w[i++] = index_offset + side_indices[j];
+						if (visual) {
+							VoxelMesherBlocky::Arrays &arrays = out_arrays_per_material[surface.material_id];
+
+							ZN_ASSERT(surface.material_id < index_offsets.size());
+							int &index_offset = index_offsets[surface.material_id];
+
+
+							const StdVector<Vector2f> &side_uvs = side_surface.uvs;
+							const StdVector<float> &side_tangents = side_surface.tangents;
+
+							// Append vertices of the faces in one go, don't use push_back
+
+							{
+								const int append_index = arrays.positions.size();
+								arrays.positions.resize(arrays.positions.size() + vertex_count);
+								Vector3f *w = arrays.positions.data() + append_index;
+								for (unsigned int i = 0; i < vertex_count; ++i) {
+									w[i] = side_positions[i] + pos;
+								}
 							}
+
+							{
+								const int append_index = arrays.uvs.size();
+								arrays.uvs.resize(arrays.uvs.size() + vertex_count);
+								memcpy(arrays.uvs.data() + append_index, side_uvs.data(), vertex_count * sizeof(Vector2f));
+							}
+
+							if (side_tangents.size() > 0) {
+								const int append_index = arrays.tangents.size();
+								arrays.tangents.resize(arrays.tangents.size() + vertex_count * 4);
+								memcpy(arrays.tangents.data() + append_index,
+									   side_tangents.data(),
+									   (vertex_count * 4) * sizeof(float));
+							}
+
+							{
+								const int append_index = arrays.normals.size();
+								arrays.normals.resize(arrays.normals.size() + vertex_count);
+								Vector3f *w = arrays.normals.data() + append_index;
+								for (unsigned int i = 0; i < vertex_count; ++i) {
+									w[i] = to_vec3f(Cube::g_side_normals[side]);
+								}
+							}
+
+							{
+								const int append_index = arrays.colors.size();
+								arrays.colors.resize(arrays.colors.size() + vertex_count);
+								Color *w = arrays.colors.data() + append_index;
+
+								if (bake_occlusion) {
+									for (unsigned int i = 0; i < vertex_count; ++i) {
+										const Vector3f vertex_pos = side_positions[i];
+
+										// General purpose occlusion colouring.
+										// TODO Optimize for cubes
+										// TODO Fix occlusion inconsistency caused by triangles orientation? Not sure if
+										// worth it
+										float shade = 0;
+										for (unsigned int j = 0; j < 4; ++j) {
+											unsigned int corner = Cube::g_side_corners[side][j];
+											if (shaded_corner[corner] != 0) {
+												float s = baked_occlusion_darkness *
+														static_cast<float>(shaded_corner[corner]);
+												// float k = 1.f - Cube::g_corner_position[corner].distance_to(v);
+												float k = 1.f -
+														math::distance_squared(Cube::g_corner_position[corner], vertex_pos);
+												if (k < 0.0) {
+													k = 0.0;
+												}
+												s *= k;
+												if (s > shade) {
+													shade = s;
+												}
+											}
+										}
+										const float gs = 1.0 - shade;
+										w[i] = Color(gs, gs, gs) * modulate_color;
+									}
+
+								} else {
+									for (unsigned int i = 0; i < vertex_count; ++i) {
+										w[i] = modulate_color;
+									}
+								}
+							}
+
+
+							{
+								int i = arrays.indices.size();
+								arrays.indices.resize(arrays.indices.size() + index_count);
+								int *w = arrays.indices.data();
+								for (unsigned int j = 0; j < index_count; ++j) {
+									w[i++] = index_offset + side_indices[j];
+								}
+							}
+
+							index_offset += vertex_count;
 						}
 
 						if (collision_surface != nullptr && surface.collision_enabled) {
+							if (collision_faces != nullptr && voxel.has_unit_cube_geometry &&
+								side_surfaces == &model.sides_surfaces[side]) {
+								const uint32_t neighbor_id = type_buffer[voxel_index + side_neighbor_lut[side]];
+								// Keep interfaces against other models intact, including overlapping transparent sides.
+								if (neighbor_id >= library.models.size() || library.models[neighbor_id].empty) {
+									collision_faces->add(side, Vector3i(x, y, z) - min);
+									continue;
+								}
+							}
 							StdVector<Vector3f> &dst_positions = collision_surface->positions;
 							StdVector<int> &dst_indices = collision_surface->indices;
 
@@ -408,8 +426,6 @@ void generate_mesh(
 
 							collision_surface_index_offset += vertex_count;
 						}
-
-						index_offset += vertex_count;
 					}
 				}
 
@@ -421,41 +437,45 @@ void generate_mesh(
 					}
 					// TODO Get rid of push_backs
 
-					VoxelMesherBlocky::Arrays &arrays = out_arrays_per_material[surface.material_id];
-
-					ZN_ASSERT(surface.material_id < index_offsets.size());
-					int &index_offset = index_offsets[surface.material_id];
-
 					const StdVector<Vector3f> &positions = surface.positions;
 					const unsigned int vertex_count = positions.size();
-
-					const StdVector<Vector3f> &normals = surface.normals;
-					const StdVector<Vector2f> &uvs = surface.uvs;
-					const StdVector<float> &tangents = surface.tangents;
-
 					const Vector3f pos(x - 1, y - 1, z - 1);
-
-					if (tangents.size() > 0) {
-						const int append_index = arrays.tangents.size();
-						arrays.tangents.resize(arrays.tangents.size() + vertex_count * 4);
-						memcpy(arrays.tangents.data() + append_index,
-							   tangents.data(),
-							   (vertex_count * 4) * sizeof(float));
-					}
-
-					for (unsigned int i = 0; i < vertex_count; ++i) {
-						arrays.normals.push_back(normals[i]);
-						arrays.uvs.push_back(uvs[i]);
-						arrays.positions.push_back(positions[i] + pos);
-						// TODO handle ambient occlusion on inner parts
-						arrays.colors.push_back(modulate_color);
-					}
-
 					const StdVector<int> &indices = surface.indices;
 					const unsigned int index_count = indices.size();
 
-					for (unsigned int i = 0; i < index_count; ++i) {
-						arrays.indices.push_back(index_offset + indices[i]);
+					if (visual) {
+						VoxelMesherBlocky::Arrays &arrays = out_arrays_per_material[surface.material_id];
+
+						ZN_ASSERT(surface.material_id < index_offsets.size());
+						int &index_offset = index_offsets[surface.material_id];
+
+
+						const StdVector<Vector3f> &normals = surface.normals;
+						const StdVector<Vector2f> &uvs = surface.uvs;
+						const StdVector<float> &tangents = surface.tangents;
+
+
+						if (tangents.size() > 0) {
+							const int append_index = arrays.tangents.size();
+							arrays.tangents.resize(arrays.tangents.size() + vertex_count * 4);
+							memcpy(arrays.tangents.data() + append_index,
+								   tangents.data(),
+								   (vertex_count * 4) * sizeof(float));
+						}
+
+						for (unsigned int i = 0; i < vertex_count; ++i) {
+							arrays.normals.push_back(normals[i]);
+							arrays.uvs.push_back(uvs[i]);
+							arrays.positions.push_back(positions[i] + pos);
+							// TODO handle ambient occlusion on inner parts
+							arrays.colors.push_back(modulate_color);
+						}
+
+
+						for (unsigned int i = 0; i < index_count; ++i) {
+							arrays.indices.push_back(index_offset + indices[i]);
+						}
+						index_offset += vertex_count;
 					}
 
 					if (collision_surface != nullptr && surface.collision_enabled) {
@@ -472,7 +492,6 @@ void generate_mesh(
 						collision_surface_index_offset += vertex_count;
 					}
 
-					index_offset += vertex_count;
 				}
 			}
 		}
@@ -531,6 +550,16 @@ void VoxelMesherBlocky::set_occlusion_enabled(bool enable) {
 bool VoxelMesherBlocky::get_occlusion_enabled() const {
 	RWLockRead rlock(_parameters_lock);
 	return _parameters.bake_occlusion;
+}
+
+void VoxelMesherBlocky::set_collision_face_merging_enabled(bool enabled) {
+	RWLockWrite wlock(_parameters_lock);
+	_parameters.merge_collision_faces = enabled;
+}
+
+bool VoxelMesherBlocky::is_collision_face_merging_enabled() const {
+	RWLockRead rlock(_parameters_lock);
+	return _parameters.merge_collision_faces;
 }
 
 void VoxelMesherBlocky::set_shadow_occluder_side(Side side, bool enabled) {
@@ -636,6 +665,15 @@ void VoxelMesherBlocky::build(VoxelMesher::Output &output, const VoxelMesher::In
 	if (input.collision_hint) {
 		collision_surface = &output.collision_surface;
 	}
+	blocky::CollisionFaces *collision_faces = nullptr;
+	const Vector3i mesh_size = block_size - Vector3iUtil::create(2 * PADDING);
+	if (collision_surface != nullptr && params.merge_collision_faces &&
+		mesh_size.x <= blocky::CollisionFaces::MAX_SIZE && mesh_size.y <= blocky::CollisionFaces::MAX_SIZE &&
+		mesh_size.z <= blocky::CollisionFaces::MAX_SIZE) {
+		static thread_local blocky::CollisionFaces faces;
+		faces.reset(mesh_size);
+		collision_faces = &faces;
+	}
 
 	unsigned int material_count = 0;
 	{
@@ -657,14 +695,16 @@ void VoxelMesherBlocky::build(VoxelMesher::Output &output, const VoxelMesher::In
 				blocky::generate_mesh(
 						arrays_per_material,
 						collision_surface,
+						collision_faces,
 						raw_channel,
 						block_size,
 						library_baked_data,
-						params.bake_occlusion,
+						input.visual_hint && params.bake_occlusion,
 						baked_occlusion_darkness,
-						tint_sampler
+						tint_sampler,
+						input.visual_hint
 				);
-				if (input.lod_index > 0) {
+				if (input.visual_hint && input.lod_index > 0) {
 					blocky::append_skirts(
 							raw_channel, block_size, arrays_per_material, library_baked_data, tint_sampler
 					);
@@ -676,14 +716,16 @@ void VoxelMesherBlocky::build(VoxelMesher::Output &output, const VoxelMesher::In
 				blocky::generate_mesh(
 						arrays_per_material,
 						collision_surface,
+						collision_faces,
 						model_ids,
 						block_size,
 						library_baked_data,
-						params.bake_occlusion,
+						input.visual_hint && params.bake_occlusion,
 						baked_occlusion_darkness,
-						tint_sampler
+						tint_sampler,
+						input.visual_hint
 				);
-				if (input.lod_index > 0) {
+				if (input.visual_hint && input.lod_index > 0) {
 					blocky::append_skirts(model_ids, block_size, arrays_per_material, library_baked_data, tint_sampler);
 				}
 			} break;
@@ -692,6 +734,10 @@ void VoxelMesherBlocky::build(VoxelMesher::Output &output, const VoxelMesher::In
 				ERR_PRINT("Unsupported voxel depth");
 				return;
 		}
+	}
+
+	if (collision_faces != nullptr) {
+		collision_faces->append_to(*collision_surface);
 	}
 
 	if (input.lod_index > 0) {
@@ -707,6 +753,10 @@ void VoxelMesherBlocky::build(VoxelMesher::Output &output, const VoxelMesher::In
 				p = p * lod_scale;
 			}
 		}
+	}
+
+	if (!input.visual_hint) {
+		return;
 	}
 
 	// TODO Optimization: we could return a single byte array and use Mesh::add_surface down the line?
@@ -887,6 +937,12 @@ void VoxelMesherBlocky::_bind_methods() {
 
 	ClassDB::bind_method(D_METHOD("set_occlusion_enabled", "enable"), &VoxelMesherBlocky::set_occlusion_enabled);
 	ClassDB::bind_method(D_METHOD("get_occlusion_enabled"), &VoxelMesherBlocky::get_occlusion_enabled);
+	ClassDB::bind_method(
+			D_METHOD("set_collision_face_merging_enabled", "enabled"), &VoxelMesherBlocky::set_collision_face_merging_enabled
+	);
+	ClassDB::bind_method(
+			D_METHOD("is_collision_face_merging_enabled"), &VoxelMesherBlocky::is_collision_face_merging_enabled
+	);
 
 	ClassDB::bind_method(D_METHOD("set_occlusion_darkness", "value"), &VoxelMesherBlocky::set_occlusion_darkness);
 	ClassDB::bind_method(D_METHOD("get_occlusion_darkness"), &VoxelMesherBlocky::get_occlusion_darkness);
@@ -914,6 +970,11 @@ void VoxelMesherBlocky::_bind_methods() {
 			"get_library"
 	);
 	ADD_PROPERTY(PropertyInfo(Variant::BOOL, "occlusion_enabled"), "set_occlusion_enabled", "get_occlusion_enabled");
+	ADD_PROPERTY(
+			PropertyInfo(Variant::BOOL, "collision_face_merging_enabled"),
+			"set_collision_face_merging_enabled",
+			"is_collision_face_merging_enabled"
+	);
 	ADD_PROPERTY(
 			PropertyInfo(Variant::FLOAT, "occlusion_darkness", PROPERTY_HINT_RANGE, "0,1,0.01"),
 			"set_occlusion_darkness",

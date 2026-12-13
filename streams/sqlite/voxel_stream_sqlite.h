@@ -2,6 +2,7 @@
 #define VOXEL_STREAM_SQLITE_H
 
 #include "../../util/containers/std_vector.h"
+#include "../../util/godot/core/typed_array.h"
 #include "../../util/string/std_string.h"
 #include "../../util/thread/mutex.h"
 #include "../voxel_block_serializer.h"
@@ -131,6 +132,8 @@ private:
 	};
 
 	bool flush_cache_to_connection(sqlite::Connection *p_connection);
+	Variant _b_get_saved_voxel_block_positions();
+	Variant _b_load_voxel_blocks_at(const TypedArray<Vector3i> &positions);
 
 	static void _bind_methods();
 

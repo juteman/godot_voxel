@@ -138,9 +138,46 @@ public:
 		uint32_t time_request_blocks_to_load = 0;
 		uint32_t time_process_load_responses = 0;
 		uint32_t time_request_blocks_to_update = 0;
+		uint64_t collision_surface_triangles_applied_total = 0;
+		uint64_t time_detect_pair_us = 0;
+		uint64_t time_detect_data_us = 0;
+		uint64_t time_detect_mesh_view_us = 0;
+		uint64_t time_detect_mesh_unview_us = 0;
+		uint64_t time_detect_drop_mesh_us = 0;
+		uint64_t time_detect_drop_collision_us = 0;
+		uint64_t time_detect_exit_signal_us = 0;
+		uint64_t visual_view_steps = 0;
+		uint64_t visual_view_pending_steps = 0;
+		uint64_t time_apply_data_total_us = 0;
+		uint64_t data_apply_max_result_us = 0;
+		uint64_t time_apply_mesh_total_us = 0;
+		uint64_t time_apply_mesh_visual_total_us = 0;
+		uint64_t time_apply_mesh_collision_total_us = 0;
+		uint64_t time_prepare_collision_faces_total_us = 0;
+		uint64_t time_create_collision_resource_total_us = 0;
+		uint64_t time_attach_collision_total_us = 0;
+		uint64_t time_release_collision_total_us = 0;
+		uint64_t collision_commits_total = 0;
+		uint64_t collision_only_mesh_tasks_total = 0;
+		uint64_t collision_wait_max_us = 0;
+		uint64_t collision_commit_max_us = 0;
+		uint64_t time_prioritize_collisions_total_us = 0;
+		uint64_t collision_oldest_pending_us = 0;
+		uint64_t time_apply_enter_signal_total_us = 0;
+		uint64_t time_mesh_queue_wait_total_us = 0;
+		uint64_t mesh_tasks_applied_total = 0;
+		uint64_t mesh_queue_wait_max_since_start_us = 0;
 	};
 
 	const Stats &get_stats() const;
+	void set_data_block_apply_budget_enabled(bool enabled);
+	bool is_data_block_apply_budget_enabled() const;
+	void set_visual_view_budget_enabled(bool enabled) { _visual_view_budget_enabled = enabled; }
+	bool is_visual_view_budget_enabled() const { return _visual_view_budget_enabled; }
+	void set_collision_view_distance(int distance);
+	int get_collision_view_distance() const;
+	void set_collision_submission_budget_enabled(bool enabled);
+	bool is_collision_submission_budget_enabled() const;
 
 	// struct BlockToSave {
 	// 	std::shared_ptr<VoxelBuffer> voxels;
@@ -209,11 +246,18 @@ private:
 			const ViewerID viewer_id,
 			const Box3i prev_data_box,
 			const Box3i new_data_box,
-			const bool can_load_blocks
+			const bool can_load_blocks,
+			const bool notify_generator = true
 	);
+	struct PairedViewer;
+	void plan_visual_view_steps(PairedViewer &viewer, Box3i data_bounds);
+	void apply_visual_view_step(PairedViewer &viewer);
 	// void process_received_data_blocks();
 	void process_meshing();
-	void apply_mesh_update(const VoxelEngine::BlockMeshOutput &ob);
+	void apply_mesh_update(VoxelEngine::BlockMeshOutput &ob);
+	void apply_visual_update(VoxelMeshBlockVT &block, VoxelEngine::BlockMeshOutput &ob);
+	void apply_collision(VoxelMeshBlockVT &block, const VoxelMesher::Output &surfaces);
+	void process_collision_queue(uint64_t budget_us);
 	void apply_data_block_response(VoxelEngine::BlockDataOutput &ob);
 
 	void _on_stream_params_changed();
@@ -234,7 +278,8 @@ private:
 	void unload_mesh_block(Vector3i bpos);
 	// void make_data_block_dirty(Vector3i bpos);
 	void try_schedule_mesh_update(VoxelMeshBlockVT &block);
-	void try_schedule_mesh_update_from_data(const Box3i &box_in_voxels);
+	void try_schedule_mesh_update_from_data(const Box3i &box_in_voxels, bool edited = false);
+	void invalidate_block_mesh(VoxelMeshBlockVT &block, bool edited);
 
 	void save_all_modified_blocks(bool with_copy, std::shared_ptr<AsyncDependencyTracker> tracker) override;
 	void get_viewer_pos_and_direction(Vector3 &out_pos, Vector3 &out_direction) const;
@@ -250,6 +295,8 @@ private:
 
 	void emit_mesh_block_entered(Vector3i bpos);
 	void emit_mesh_block_exited(Vector3i bpos);
+	void flush_mesh_block_exits();
+	void apply_data_block_response_timed(VoxelEngine::BlockDataOutput &output);
 
 	bool try_get_paired_viewer_index(ViewerID id, size_t &out_i) const;
 
@@ -279,11 +326,14 @@ private:
 	void _b_set_bounds(AABB aabb);
 	AABB _b_get_bounds() const;
 	bool _b_try_set_block_data(Vector3i position, Ref<godot::VoxelBuffer> voxel_data);
+	Variant _b_collect_loaded_block_types(Vector3i p_block, PackedInt32Array p_types, int p_ignore_if_unedited) const;
 	Dictionary _b_get_statistics() const;
 	PackedInt32Array _b_get_viewer_network_peer_ids_in_area(Vector3i area_origin, Vector3i area_size) const;
 	void _b_rpc_receive_block(PackedByteArray data);
 	void _b_rpc_receive_area(PackedByteArray data);
 	bool _b_is_area_meshed(AABB aabb) const;
+	bool _b_is_area_visual_meshed(AABB aabb) const;
+	bool _b_is_area_collision_ready(AABB aabb) const;
 
 	VolumeID _volume_id;
 
@@ -293,6 +343,7 @@ private:
 			Vector3i local_position_voxels;
 			Box3i data_box; // In block coordinates
 			Box3i mesh_box;
+			Box3i collision_box;
 			int horizontal_view_distance_voxels = 0;
 			int vertical_view_distance_voxels = 0;
 			bool requires_collisions = false;
@@ -301,6 +352,18 @@ private:
 		ViewerID id;
 		State state;
 		State prev_state;
+		bool budget_visual = false;
+		struct VisualTile {
+			Box3i mesh_box;
+			Box3i data_box;
+		};
+		struct VisualStep {
+			Vector3i key;
+			VisualTile tile;
+		};
+		StdUnorderedMap<Vector3i, VisualTile> applied_visual_tiles;
+		StdVector<VisualStep> visual_steps;
+		size_t next_visual_step = 0;
 	};
 
 	StdVector<PairedViewer> _paired_viewers;
@@ -319,12 +382,27 @@ private:
 
 	struct LoadingBlock {
 		RefCount viewers;
+		uint64_t request_id = 0;
 		// TODO Optimize allocations here
 		StdVector<ViewerID> viewers_to_notify;
 	};
 
 	// Blocks currently being loaded.
 	StdUnorderedMap<Vector3i, LoadingBlock> _loading_blocks;
+	uint64_t _next_load_request_id = 0;
+	bool _data_block_apply_budget_enabled = true;
+	bool _visual_view_budget_enabled = false;
+	bool _collision_submission_budget_enabled = false;
+	int _collision_view_distance = 0;
+	uint64_t _next_mesh_revision = 0;
+	struct PendingCollision {
+		VoxelMesher::Output surfaces;
+		uint64_t revision = 0;
+		uint64_t queued_us = 0;
+	};
+	StdUnorderedMap<Vector3i, PendingCollision> _pending_collisions;
+	StdVector<Vector3i> _mesh_block_exits;
+	StdVector<Vector3i> _visual_mesh_block_exits;
 	// Blocks that should be loaded on the next process call.
 	// The order in that list does not matter.
 	StdVector<Vector3i> _blocks_pending_load;

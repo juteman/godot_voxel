@@ -41,6 +41,12 @@
 			<description>
 			</description>
 		</method>
+		<method name="get_collision_view_distance" qualifiers="const">
+			<return type="int" />
+			<description>
+				Returns the horizontal collision distance cap in world units. Zero uses each viewer's full view distance.
+			</description>
+		</method>
 		<method name="get_data_block_size" qualifiers="const">
 			<return type="int" />
 			<description>
@@ -50,20 +56,19 @@
 			<return type="Dictionary" />
 			<description>
 				Gets debug information about how much time is spent processing the terrain.
-				The returned dictionary has the following structure:
+				The returned dictionary includes the following streaming counters:
 				[codeblock]
 				{
 					"time_detect_required_blocks": int,
 					"time_request_blocks_to_load": int,
 					"time_process_load_responses": int,
 					"time_request_blocks_to_update": int,
-					"time_process_update_responses": int,
-					"remaining_main_thread_blocks": int,
 					"dropped_block_loads": int,
 					"dropped_block_meshs": int,
 					"updated_blocks": int
 				}
 				[/codeblock]
+				Collision timings with the [code]_total_us[/code] suffix accumulate over the terrain's lifetime. [code]collision_queue_size[/code] counts pending commits. [code]collision_oldest_pending_us[/code] tracks the queue's oldest result and [code]tracked_mesh_blocks[/code] counts blocks referenced by a mesh or collision viewer.
 			</description>
 		</method>
 		<method name="get_viewer_network_peer_ids_in_area" qualifiers="const">
@@ -79,13 +84,26 @@
 			<description>
 			</description>
 		</method>
+		<method name="is_area_collision_ready" qualifiers="const">
+			<return type="bool" />
+			<param index="0" name="area_in_voxels" type="AABB" />
+			<description>
+				Returns true when the latest collision results have been committed for every block intersecting the terrain-local area. Empty collision results count as ready.
+			</description>
+		</method>
 		<method name="is_area_meshed" qualifiers="const">
 			<return type="bool" />
 			<param index="0" name="area_in_voxels" type="AABB" />
 			<description>
 				Returns true if the area has been processed by meshing. It does not mean the area actually contains a mesh.
 				Returns false if the area has not been processed by meshing (therefore it is unknown whethere there should be a mesh here or not).
-				When streaming terrain, this can be used to determine if an area has fully "loaded", in case the game relies meshes or mesh colliders.
+				Use [method is_area_collision_ready] when gameplay requires current physics shapes.
+			</description>
+		</method>
+		<method name="is_collision_submission_budget_enabled" qualifiers="const">
+			<return type="bool" />
+			<description>
+				Returns whether collision results use the budgeted main-thread commit queue.
 			</description>
 		</method>
 		<method name="save_block">
@@ -95,6 +113,20 @@
 				Forces a specific block to be saved.
 				Note 1: this will only have an effect if the stream setup on this terrain supports saving.
 				Note 2: saving is asynchronous and won't block the game. the save may complete only a short time after you call this method.
+			</description>
+		</method>
+		<method name="set_collision_submission_budget_enabled">
+			<return type="void" />
+			<param index="0" name="enabled" type="bool" />
+			<description>
+				Queues collision commits separately from visual meshes when enabled. Submitting an individual shape can exceed the target budget. Disabled by default.
+			</description>
+		</method>
+		<method name="set_collision_view_distance">
+			<return type="void" />
+			<param index="0" name="distance" type="int" />
+			<description>
+				Caps collision streaming distance without changing visual streaming distance. Vertical distance follows each viewer's vertical ratio. Use zero to follow each viewer's full view distance.
 			</description>
 		</method>
 		<method name="try_set_block_data">
@@ -182,6 +214,12 @@
 			<param index="0" name="position" type="Vector3i" />
 			<description>
 				Emitted when a mesh block gets unloaded. It is the counterpart of [signal mesh_block_entered].
+			</description>
+		</signal>
+		<signal name="mesh_blocks_exited">
+			<param index="0" name="positions" type="Vector3i[]" />
+			<description>
+				Reports the mesh blocks unloaded by one viewer update or terrain reset. Uses the same positions as [signal mesh_block_exited]. Subscribe to one exit signal for a given consumer.
 			</description>
 		</signal>
 	</signals>

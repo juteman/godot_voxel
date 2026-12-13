@@ -86,7 +86,8 @@ public:
 
 	bool load_all_block_keys(
 			void *callback_data,
-			void (*process_block_func)(void *callback_data, BlockLocation location)
+			void (*process_block_func)(void *callback_data, BlockLocation location),
+			bool voxels_only = false
 	);
 
 	const Meta &get_meta() const {
@@ -119,6 +120,7 @@ private:
 	sqlite3_stmt *_save_channel_statement = nullptr;
 	sqlite3_stmt *_load_all_blocks_statement = nullptr;
 	sqlite3_stmt *_load_all_block_keys_statement = nullptr;
+	sqlite3_stmt *_load_voxel_block_keys_statement = nullptr;
 };
 
 } // namespace zylann::voxel::sqlite

@@ -15,6 +15,10 @@
 ZN_GODOT_FORWARD_DECLARE(class Node3D);
 ZN_GODOT_FORWARD_DECLARE(class ConcavePolygonShape3D);
 
+namespace zylann::godot {
+struct CollisionShapeBuildTimings;
+}
+
 namespace zylann::voxel {
 
 // Stores mesh and collider for one chunk of the rendered volume.
@@ -102,7 +106,8 @@ protected:
 
 Ref<ConcavePolygonShape3D> make_collision_shape_from_mesher_output(
 		const VoxelMesher::Output &mesher_output,
-		const VoxelMesher &mesher
+		const VoxelMesher &mesher,
+		zylann::godot::CollisionShapeBuildTimings *timings = nullptr
 );
 
 } // namespace zylann::voxel

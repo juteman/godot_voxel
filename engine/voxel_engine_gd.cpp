@@ -150,6 +150,7 @@ Dictionary to_dict(const zylann::voxel::VoxelEngine::Stats &stats) {
 	tasks["generation"] = stats.generation_tasks;
 	tasks["meshing"] = stats.meshing_tasks;
 	tasks["main_thread"] = stats.main_thread_tasks;
+	tasks["main_thread_data_apply"] = stats.main_thread_data_apply_tasks;
 #ifdef VOXEL_ENABLE_GPU
 	tasks["gpu"] = stats.gpu_tasks;
 #endif

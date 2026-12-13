@@ -513,7 +513,8 @@ void MeshBlockTask::build_mesh() {
 		collision_hint,
 		lod_hint,
 		// TODO Gathering detail texture information is not always necessary
-		true // detail_texture_hint
+		true, // detail_texture_hint
+		require_visual || fixed_terrain_revision == 0
 	};
 	mesher->build(_surfaces_output, input);
 
@@ -645,6 +646,8 @@ void MeshBlockTask::apply_result() {
 			o.mesh_material_indices = std::move(_mesh_material_indices);
 			o.has_mesh_resource = _has_mesh_resource;
 			o.visual_was_required = require_visual;
+			o.collision_was_required = collision_hint;
+			o.fixed_terrain_revision = fixed_terrain_revision;
 #ifdef VOXEL_ENABLE_SMOOTH_MESHING
 			o.detail_textures = _detail_textures;
 #endif

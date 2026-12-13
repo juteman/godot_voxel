@@ -1,4 +1,5 @@
 #include "voxel_engine.h"
+#include "../util/profiling_clock.h"
 #include "../constants/voxel_constants.h"
 #include "../generators/generate_block_task.h"
 #include "../meshers/mesh_block_task.h"
@@ -92,7 +93,8 @@ VoxelEngine::~VoxelEngine() {
 	{
 		const unsigned int max_iterations = 100;
 		unsigned int iteration = 0;
-		while (_time_spread_task_runner.get_pending_count() != 0 || _progressive_task_runner.get_pending_count() != 0) {
+		while (_time_spread_task_runner.get_pending_count() != 0 || _progressive_task_runner.get_pending_count() != 0 ||
+				_data_apply_task_runner.get_pending_count() != 0) {
 			if (iteration == max_iterations) {
 				// Tasks should not keep pushing each other endlessly, that's a bug in the tasks themselves.
 				ZN_PRINT_ERROR(
@@ -102,6 +104,7 @@ VoxelEngine::~VoxelEngine() {
 				);
 				break;
 			}
+			_data_apply_task_runner.flush();
 			_time_spread_task_runner.flush();
 			_progressive_task_runner.flush();
 			++iteration;
@@ -292,6 +295,10 @@ void VoxelEngine::push_main_thread_progressive_task(zylann::IProgressiveTask *ta
 	_progressive_task_runner.push(task);
 }
 
+void VoxelEngine::push_main_thread_data_apply_task(ITimeSpreadTask *task) {
+	_data_apply_task_runner.push(task, TimeSpreadTaskRunner::PRIORITY_NORMAL);
+}
+
 int VoxelEngine::get_main_thread_time_budget_usec() const {
 	return _main_thread_time_budget_usec;
 }
@@ -353,9 +360,32 @@ void VoxelEngine::process() {
 		ZN_DELETE(task);
 	});
 
-	// Run this after dequeueing threaded tasks, because they can add some to this runner,
-	// which could in turn complete right away (we avoid 1-frame delays this way).
-	_time_spread_task_runner.process(_main_thread_time_budget_usec);
+	// Give data its own slice so a wave of completed loads cannot starve mesh and collision application.
+	// Both runners advance at least one result when pending, even if an indivisible result uses the whole budget.
+	const uint64_t shared_budget = _main_thread_time_budget_usec;
+	const ProfilingClock apply_clock;
+	_data_apply_task_runner.process(math::min<uint64_t>(shared_budget / 4, 2000));
+	const ProfilingClock collision_clock;
+	const uint64_t collision_budget = math::min<uint64_t>(shared_budget / 4, 2000);
+	bool advanced_collision_queue = false;
+	_world.volumes.for_each_value([&](Volume &volume) {
+		const VolumeCallbacks &callbacks = volume.callbacks;
+		if (callbacks.has_collision_work == nullptr || !callbacks.has_collision_work(callbacks.data)) {
+			return;
+		}
+		const uint64_t collision_elapsed = collision_clock.get_elapsed_microseconds();
+		const uint64_t total_elapsed = apply_clock.get_elapsed_microseconds();
+		const uint64_t remaining = math::min(
+				collision_elapsed < collision_budget ? collision_budget - collision_elapsed : 0,
+				total_elapsed < shared_budget ? shared_budget - total_elapsed : 0
+		);
+		if (!advanced_collision_queue || remaining > 0) {
+			callbacks.apply_collisions(callbacks.data, remaining);
+			advanced_collision_queue = true;
+		}
+	});
+	const uint64_t elapsed = apply_clock.get_elapsed_microseconds();
+	_time_spread_task_runner.process(elapsed < shared_budget ? shared_budget - elapsed : 0);
 
 	_progressive_task_runner.process();
 
@@ -438,7 +468,9 @@ VoxelEngine::Stats VoxelEngine::get_stats() const {
 	s.generation_tasks = _debug_generate_block_task_count;
 	s.meshing_tasks = MeshBlockTask::debug_get_running_count();
 	s.streaming_tasks = LoadBlockDataTask::debug_get_running_count() + SaveBlockDataTask::debug_get_running_count();
-	s.main_thread_tasks = _time_spread_task_runner.get_pending_count() + _progressive_task_runner.get_pending_count();
+	s.main_thread_data_apply_tasks = _data_apply_task_runner.get_pending_count();
+	s.main_thread_tasks = _time_spread_task_runner.get_pending_count() + _progressive_task_runner.get_pending_count() +
+			s.main_thread_data_apply_tasks;
 #ifdef VOXEL_ENABLE_GPU
 	s.gpu_tasks = _gpu_task_runner.get_pending_task_count();
 #endif

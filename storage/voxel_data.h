@@ -326,6 +326,12 @@ public:
 	// Can return null.
 	std::shared_ptr<VoxelBuffer> try_get_block_voxels(Vector3i bpos);
 
+	// Returns false when the loaded data is busy. Pairs are local XYZ-linear
+	// indices and TYPE IDs. Missing blocks are empty; never runs the generator.
+	bool try_collect_loaded_block_types(
+			Vector3i p_block, Span<const int32_t> p_types, int32_t p_ignore_if_unedited, StdVector<int32_t> &r_cells
+	) const;
+
 	////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
 	// Reference-counted API (LOD0 only)
 	// Data blocks have a reference count that can be optionally used.

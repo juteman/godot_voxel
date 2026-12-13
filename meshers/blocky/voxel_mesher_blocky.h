@@ -32,6 +32,9 @@ public:
 	void set_occlusion_enabled(bool enable);
 	bool get_occlusion_enabled() const;
 
+	void set_collision_face_merging_enabled(bool enabled);
+	bool is_collision_face_merging_enabled() const;
+
 	enum Side {
 		SIDE_NEGATIVE_X = 0,
 		SIDE_POSITIVE_X,
@@ -111,6 +114,7 @@ private:
 	struct Parameters {
 		float baked_occlusion_darkness = 0.8;
 		bool bake_occlusion = true;
+		bool merge_collision_faces = true;
 		uint8_t shadow_occluders_mask = 0;
 		Ref<VoxelBlockyLibraryBase> library;
 		TintMode tint_mode = TINT_NONE;

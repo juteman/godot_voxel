@@ -282,6 +282,7 @@ void VoxelBlockyModelCube::bake(blocky::ModelBakingContext &ctx) const {
 	baked_data.clear();
 
 	bake_cube_geometry(*this, baked_data, _atlas_size_in_tiles, ctx.material_indexer, ctx.tangents_enabled);
+	baked_data.has_unit_cube_geometry = (_height == 1.f);
 	VoxelBlockyModel::bake(ctx);
 }
 

@@ -45,6 +45,8 @@ public:
 		// If true, the mesher can collect some extra information which can be useful to speed up detail texture
 		// baking. Depends on the mesher.
 		bool detail_texture_hint = false;
+		// Meshers with a dedicated collision surface may skip visual attributes when only collision is needed.
+		bool visual_hint = true;
 	};
 
 	struct Output {

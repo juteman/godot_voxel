@@ -65,6 +65,8 @@ public:
 		bool has_mesh_resource;
 		// Tells if the meshing task was required to build a rendering mesh if possible.
 		bool visual_was_required;
+		bool collision_was_required;
+		uint64_t fixed_terrain_revision = 0;
 #ifdef VOXEL_ENABLE_SMOOTH_MESHING
 		// Can be null. Attached to meshing output so it is tracked more easily, because it is baked asynchronously
 		// starting from the mesh task, and it might complete earlier or later than the mesh.
@@ -107,6 +109,8 @@ public:
 #endif
 
 	struct VolumeCallbacks {
+		bool (*has_collision_work)(void *) = nullptr;
+		void (*apply_collisions)(void *, uint64_t) = nullptr;
 		void (*mesh_output_callback)(void *, BlockMeshOutput &) = nullptr;
 		void (*data_output_callback)(void *, BlockDataOutput &) = nullptr;
 #ifdef VOXEL_ENABLE_SMOOTH_MESHING
@@ -211,6 +215,7 @@ public:
 	// void set_threaded_graphics_resource_building_enabled(bool enabled);
 
 	void push_main_thread_progressive_task(IProgressiveTask *task);
+	void push_main_thread_data_apply_task(ITimeSpreadTask *task);
 
 	// Thread-safe.
 	void push_async_task(IThreadedTask *task);
@@ -267,6 +272,7 @@ public:
 		int streaming_tasks;
 		int meshing_tasks;
 		int main_thread_tasks;
+		int main_thread_data_apply_tasks;
 #ifdef VOXEL_ENABLE_GPU
 		int gpu_tasks;
 #endif
@@ -339,6 +345,7 @@ private:
 	ThreadedTaskRunner _general_thread_pool;
 	// For tasks that can only run on the main thread and be spread out over frames
 	TimeSpreadTaskRunner _time_spread_task_runner;
+	TimeSpreadTaskRunner _data_apply_task_runner;
 	unsigned int _main_thread_time_budget_usec = DEFAULT_MAIN_THREAD_BUDGET_USEC;
 	ProgressiveTaskRunner _progressive_task_runner;
 

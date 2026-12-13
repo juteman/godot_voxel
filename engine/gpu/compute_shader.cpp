@@ -12,6 +12,9 @@
 #include "../../util/profiling.h"
 #include "../../util/string/format.h"
 #include "../voxel_engine.h"
+#if defined(ZN_GODOT)
+#include "core/version.h"
+#endif
 
 namespace zylann::voxel {
 
@@ -49,10 +52,29 @@ String get_compute_shader_cache_base_dir() {
 }
 
 String get_compute_shader_binary_cache_path(const String &source_hash, const String &device_cache_uuid, const String &name) {
-	
+	// A device UUID can survive a Godot shader container ABI change (4.7 -> 4.8).
+	// Never pass an unversioned binary to the driver to probe compatibility.
+#if defined(ZN_GODOT)
+	const String build = String(GODOT_VERSION_FULL_BUILD) + "-" + GODOT_VERSION_HASH;
+#else
+	const Dictionary version = Engine::get_singleton()->get_version_info();
+	const String build = String(version["string"]) + "-" + String(version["hash"]);
+#endif
+	const String key = (build + "|" + device_cache_uuid + "|" + source_hash + "|" + name).sha256_text();
 	return get_compute_shader_cache_base_dir()
 			.path_join(name.validate_filename())
-			.path_join(vformat("%s.%s.bin.cache", source_hash, device_cache_uuid));
+			.path_join("vwc2-" + key + ".bin.cache");
+}
+
+constexpr int CACHE_HEADER_BYTES = 64;
+constexpr int MAX_BINARY_BYTES = 16 * 1024 * 1024;
+
+String compute_shader_checksum(const String &path, const PackedByteArray &binary) {
+#if defined(ZN_GODOT)
+	return (path.get_file() + String::hex_encode_buffer(binary.ptr(), binary.size())).sha256_text();
+#else
+	return (path.get_file() + binary.hex_encode()).sha256_text();
+#endif
 }
 
 PackedByteArray load_compute_shader_binary_from_cache(const String &cache_file_path) {
@@ -69,11 +91,9 @@ PackedByteArray load_compute_shader_binary_from_cache(const String &cache_file_p
 	);
 
 	const uint64_t length = file->get_length();
-	ZN_ASSERT_RETURN_V_MSG(
-			length != 0,
-			PackedByteArray(),
-			format("VoxelRD compute shader binary cache file is empty for {}", cache_file_path)
-	);
+	if (length <= CACHE_HEADER_BYTES || length > CACHE_HEADER_BYTES + MAX_BINARY_BYTES) {
+		return PackedByteArray();
+	}
 
 	PackedByteArray bytes;
 	bytes.resize(length);
@@ -84,7 +104,12 @@ PackedByteArray load_compute_shader_binary_from_cache(const String &cache_file_p
 			format("Could not read full VoxelRD compute shader binary cache file for {}", cache_file_path)
 	);
 
-	return bytes;
+	const PackedByteArray payload = bytes.slice(CACHE_HEADER_BYTES);
+	const CharString expected = compute_shader_checksum(cache_file_path, payload).utf8();
+	if (memcmp(bytes.ptr(), expected.get_data(), CACHE_HEADER_BYTES) != 0) {
+		return PackedByteArray();
+	}
+	return payload;
 }
 
 void save_compute_shader_binary_to_cache(
@@ -109,6 +134,7 @@ void save_compute_shader_binary_to_cache(
 		return;
 	}
 
+	file->store_string(compute_shader_checksum(cache_file_path, shader_binary));
 	zylann::godot::store_buffer(**file, to_span(shader_binary));
 }
 
@@ -187,13 +213,10 @@ RID load_compute_shader_from_glsl(RenderingDevice &rd, String source_text, Strin
 	shader_binary = zylann::godot::shader_compile_binary_from_spirv(rd, **shader_spirv, name);
 	ERR_FAIL_COND_V(shader_binary.is_empty(), RID());
 
-	// Only cache if enabled
-	if(shader_cache_enabled)
-	{
-		save_compute_shader_binary_to_cache(binary_cache_file_path, shader_binary, name);
-	}		
-
 	shader_rid = rd.shader_create_from_bytecode(shader_binary);
+	if (shader_rid.is_valid() && shader_cache_enabled && shader_binary.size() <= MAX_BINARY_BYTES) {
+		save_compute_shader_binary_to_cache(binary_cache_file_path, shader_binary, name);
+	}
 
 	return shader_rid;
 }

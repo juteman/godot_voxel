@@ -329,6 +329,9 @@ bool Connection::open(const char *fpath, const BlockLocation::CoordinateFormat p
 	if (!prepare(db, &_load_all_block_keys_statement, "SELECT loc FROM blocks")) {
 		return false;
 	}
+	if (!prepare(db, &_load_voxel_block_keys_statement, "SELECT loc FROM blocks WHERE vb IS NOT NULL AND length(vb) > 0")) {
+		return false;
+	}
 
 	// Is the database setup?
 	Meta meta = load_meta();
@@ -390,6 +393,7 @@ void Connection::close() {
 	finalize(_save_channel_statement);
 	finalize(_load_all_blocks_statement);
 	finalize(_load_all_block_keys_statement);
+	finalize(_load_voxel_block_keys_statement);
 	sqlite3_close(_db);
 	_db = nullptr;
 	_opened_path.clear();
@@ -640,13 +644,14 @@ bool Connection::load_all_blocks(
 
 bool Connection::load_all_block_keys(
 		void *callback_data,
-		void (*process_block_func)(void *callback_data, BlockLocation location)
+		void (*process_block_func)(void *callback_data, BlockLocation location),
+		bool voxels_only
 ) {
 	ZN_PROFILE_SCOPE();
 	ZN_ASSERT(process_block_func != nullptr);
 
 	sqlite3 *db = _db;
-	sqlite3_stmt *load_all_block_keys_statement = _load_all_block_keys_statement;
+	sqlite3_stmt *load_all_block_keys_statement = voxels_only ? _load_voxel_block_keys_statement : _load_all_block_keys_statement;
 
 	int rc;
 

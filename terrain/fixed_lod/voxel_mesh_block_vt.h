@@ -30,6 +30,16 @@ public:
 	// This is needed to know if the area is loaded, in terms of collisions. If the game uses voxels directly for
 	// collision, it may be a better idea to use `is_area_editable` and not use mesh blocks
 	bool is_loaded = false;
+	// Revisions are unique across block lifetimes, so an unloaded block can safely re-enter at the same position.
+	uint64_t mesh_revision = 0;
+	uint64_t pending_mesh_revision = 0;
+	bool visual_current = false;
+	// Published visual ownership, including successfully meshed empty blocks.
+	bool visual_loaded = false;
+	bool collision_payload_current = false;
+	// An empty collider is a successful result. The old shape may stay installed during an edit.
+	bool collision_ready = false;
+	bool collision_edit_priority = false;
 
 	VoxelMeshBlockVT(const Vector3i bpos, unsigned int size) : VoxelMeshBlock(bpos) {
 		_position_in_voxels = bpos * size;
