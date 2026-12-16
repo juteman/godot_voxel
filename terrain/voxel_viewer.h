@@ -38,6 +38,7 @@ public:
 
 	void set_enabled_in_editor(bool enable);
 	bool is_enabled_in_editor() const;
+	ViewerID get_viewer_id() const { return _viewer_id; }
 
 protected:
 	void _notification(int p_what);

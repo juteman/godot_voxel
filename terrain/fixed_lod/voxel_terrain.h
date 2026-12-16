@@ -26,6 +26,7 @@ class AsyncDependencyTracker;
 namespace voxel {
 
 class VoxelTool;
+class VoxelViewer;
 class VoxelSaveCompletionTracker;
 class VoxelTerrainMultiplayerSynchronizer;
 class BufferedTaskScheduler;
@@ -85,6 +86,7 @@ public:
 	float get_collision_margin() const;
 
 	int get_max_view_distance() const;
+	void set_authoring_viewer(VoxelViewer *viewer);
 	void set_max_view_distance(int distance_in_voxels);
 
 	void set_block_enter_notification_enabled(bool enable);
@@ -376,6 +378,9 @@ private:
 	uint32_t _mesh_block_size_po2 = constants::DEFAULT_BLOCK_SIZE_PO2;
 
 	unsigned int _max_view_distance_voxels = 128;
+	// Temporary editor ownership, never serialized with the terrain.
+	ViewerID _authoring_viewer_id;
+	bool _has_authoring_viewer = false;
 
 	// TODO Terrains only need to handle the visible portion of voxels, which reduces the bounds blocks to handle.
 	// Therefore, could a simple grid be better to use than a hashmap?

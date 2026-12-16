@@ -122,6 +122,13 @@
 				Queues collision commits separately from visual meshes when enabled. Submitting an individual shape can exceed the target budget. Disabled by default.
 			</description>
 		</method>
+		<method name="set_authoring_viewer">
+			<return type="void" />
+			<param index="0" name="viewer" type="VoxelViewer" />
+			<description>
+				In the editor, stream this terrain only for the given active viewer with a temporary distance limit of 512 voxels. Pass null to restore normal pairing. Does not change the serialized maximum view distance.
+			</description>
+		</method>
 		<method name="set_collision_view_distance">
 			<return type="void" />
 			<param index="0" name="distance" type="int" />

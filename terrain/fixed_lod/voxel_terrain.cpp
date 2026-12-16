@@ -1,4 +1,5 @@
 #include "voxel_terrain.h"
+#include "../voxel_viewer.h"
 
 #include <algorithm>
 #include <limits>
@@ -450,6 +451,18 @@ int VoxelTerrain::get_max_view_distance() const {
 	return _max_view_distance_voxels;
 }
 
+void VoxelTerrain::set_authoring_viewer(VoxelViewer *viewer) {
+	if (viewer == nullptr) {
+		_has_authoring_viewer = false;
+		return;
+	}
+	ERR_FAIL_COND(!Engine::get_singleton()->is_editor_hint());
+	ERR_FAIL_COND(!viewer->is_inside_tree() || !viewer->is_enabled_in_editor());
+	ERR_FAIL_COND(!VoxelEngine::get_singleton().viewer_exists(viewer->get_viewer_id()));
+	_authoring_viewer_id = viewer->get_viewer_id();
+	_has_authoring_viewer = true;
+}
+
 void VoxelTerrain::set_max_view_distance(int distance_in_voxels) {
 	ERR_FAIL_COND(distance_in_voxels < 0);
 	_max_view_distance_voxels = distance_in_voxels;
@@ -800,6 +813,16 @@ Dictionary VoxelTerrain::_b_get_statistics() const {
 	d["time_detect_exit_signal_us"] = _stats.time_detect_exit_signal_us;
 	d["visual_view_steps"] = _stats.visual_view_steps;
 	d["visual_view_pending_steps"] = _stats.visual_view_pending_steps;
+	d["authoring_viewer"] = _has_authoring_viewer;
+	d["paired_viewers"] = int(_paired_viewers.size());
+	if (_has_authoring_viewer) {
+		for (const PairedViewer &p : _paired_viewers) {
+			if (p.id == _authoring_viewer_id) {
+				d["authoring_horizontal_radius"] = p.state.horizontal_view_distance_voxels;
+				d["authoring_vertical_radius"] = p.state.vertical_view_distance_voxels;
+			}
+		}
+	}
 	d["time_apply_data_total_us"] = _stats.time_apply_data_total_us;
 	d["data_apply_max_result_us"] = _stats.data_apply_max_result_us;
 	d["time_apply_mesh_total_us"] = _stats.time_apply_mesh_total_us;
@@ -1486,6 +1509,15 @@ void VoxelTerrain::process_viewers() {
 	// An alternative is to use explicit cancellation tokens, which are used in VLT Clipbox.
 	VoxelEngine::get_singleton().sync_viewers_task_priority_data();
 
+	// Retain the editor viewer for other scenes. Release this terrain's
+	// override even when the owning window was destroyed unexpectedly.
+	if (_has_authoring_viewer && !VoxelEngine::get_singleton().viewer_exists(_authoring_viewer_id)) {
+		_has_authoring_viewer = false;
+	}
+	const auto accepts_viewer = [this](ViewerID id) {
+		return !_has_authoring_viewer || id == _authoring_viewer_id;
+	};
+
 	// Update viewers
 	{
 		// Our node doesn't have bounds yet, so for now viewers are always paired.
@@ -1494,7 +1526,7 @@ void VoxelTerrain::process_viewers() {
 		// Destroyed viewers
 		for (size_t i = 0; i < _paired_viewers.size(); ++i) {
 			PairedViewer &p = _paired_viewers[i];
-			if (!VoxelEngine::get_singleton().viewer_exists(p.id)) {
+			if (!accepts_viewer(p.id) || !VoxelEngine::get_singleton().viewer_exists(p.id)) {
 				ZN_PRINT_VERBOSE(format("Detected destroyed viewer {} in VoxelTerrain", p.id));
 				// Interpret removal as nullified view distance so the same code handling loading of blocks
 				// will be used to unload those viewed by this viewer.
@@ -1562,9 +1594,9 @@ void VoxelTerrain::process_viewers() {
 
 				const Vector3 local_position = world_to_local_transform.xform(viewer.world_position);
 
-				state.horizontal_view_distance_voxels =
-						math::min(view_distance_voxels_h, self._max_view_distance_voxels);
-				state.vertical_view_distance_voxels = math::min(view_distance_voxels_v, self._max_view_distance_voxels);
+				const unsigned int limit = self._has_authoring_viewer ? 512u : self._max_view_distance_voxels;
+				state.horizontal_view_distance_voxels = math::min(view_distance_voxels_h, limit);
+				state.vertical_view_distance_voxels = math::min(view_distance_voxels_v, limit);
 
 				state.local_position_voxels = math::floor_to_int(local_position);
 				state.requires_collisions = VoxelEngine::get_singleton().is_viewer_requiring_collisions(viewer_id);
@@ -1644,7 +1676,11 @@ void VoxelTerrain::process_viewers() {
 		UpdatePairedViewer u{
 			*this, bounds_in_data_blocks, bounds_in_mesh_blocks, world_to_local_transform, view_distance_scale
 		};
-		VoxelEngine::get_singleton().for_each_viewer(u);
+		VoxelEngine::get_singleton().for_each_viewer([&](ViewerID id, const VoxelEngine::Viewer &viewer) {
+			if (accepts_viewer(id)) {
+				u(id, viewer);
+			}
+		});
 	}
 
 	const bool can_load_blocks =
@@ -1663,7 +1699,7 @@ void VoxelTerrain::process_viewers() {
 
 		for (size_t i = 0; i < _paired_viewers.size(); ++i) {
 			PairedViewer &viewer = _paired_viewers[i];
-			const bool viewer_exists = VoxelEngine::get_singleton().viewer_exists(viewer.id);
+			const bool viewer_exists = accepts_viewer(viewer.id) && VoxelEngine::get_singleton().viewer_exists(viewer.id);
 			if (viewer.budget_visual) {
 				if (viewer.state.mesh_box != viewer.prev_state.mesh_box || viewer.state.data_box != viewer.prev_state.data_box) {
 					const Ref<VoxelGenerator> generator = get_generator();
@@ -2891,6 +2927,7 @@ void VoxelTerrain::_bind_methods() {
 	ClassDB::bind_method(D_METHOD("get_material_override"), &Self::get_material_override);
 
 	ClassDB::bind_method(D_METHOD("set_max_view_distance", "distance_in_voxels"), &Self::set_max_view_distance);
+	ClassDB::bind_method(D_METHOD("set_authoring_viewer", "viewer"), &Self::set_authoring_viewer);
 	ClassDB::bind_method(D_METHOD("get_max_view_distance"), &Self::get_max_view_distance);
 
 	ClassDB::bind_method(
