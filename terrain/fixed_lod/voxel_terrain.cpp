@@ -1,4 +1,6 @@
 #include "voxel_terrain.h"
+
+const void *vwc_set_prepared_jolt(const void *p_data);
 #include "../voxel_viewer.h"
 
 #include <algorithm>
@@ -2488,11 +2490,13 @@ void VoxelTerrain::apply_collision(VoxelMeshBlockVT &block, const VoxelMesher::O
 		debug_collisions = scene_tree->is_debugging_collisions_hint();
 	}
 	const bool releasing = shape.is_null() && block.has_collision_shape();
+	const void *previous_jolt = vwc_set_prepared_jolt(surfaces.collision_surface.prepared_jolt.get());
 	block.set_collision_shape(shape, debug_collisions, this, _collision_margin);
 	block.set_collision_layer(_collision_layer);
 	block.set_collision_mask(_collision_mask);
 	block.set_collision_enabled(true);
 	block.set_parent_transform(get_global_transform());
+	vwc_set_prepared_jolt(previous_jolt);
 	block.collision_ready = true;
 	block.collision_edit_priority = false;
 	if (releasing) {

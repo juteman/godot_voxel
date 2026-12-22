@@ -8,6 +8,7 @@
 #include "../util/godot/classes/image.h"
 #include "../util/godot/classes/mesh.h"
 #include "../util/macros.h"
+#include <memory>
 
 ZN_GODOT_FORWARD_DECLARE(class ShaderMaterial)
 
@@ -61,6 +62,7 @@ public:
 		uint32_t mesh_flags = 0;
 
 		struct CollisionSurface {
+			std::shared_ptr<void> prepared_jolt;
 			StdVector<Vector3f> positions;
 			StdVector<int> indices;
 			// If >= 0, the collision surface may actually be picked from a sub-section of arrays of the first surface

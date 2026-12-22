@@ -1,4 +1,6 @@
 #include "mesh_block_task.h"
+
+std::shared_ptr<void> vwc_prepare_jolt(const PackedVector3Array &p_faces);
 #include "../storage/voxel_data.h"
 #include "../terrain/voxel_mesh_block.h"
 #include "../util/dstack.h"
@@ -517,6 +519,18 @@ void MeshBlockTask::build_mesh() {
 		require_visual || fixed_terrain_revision == 0
 	};
 	mesher->build(_surfaces_output, input);
+	// Cook dense triangle soups on the mesh worker. No physics server or scene access.
+	auto &collision = _surfaces_output.collision_surface;
+	if (collision_hint && fixed_terrain_revision != 0 && collision.submesh_vertex_end == -1 &&
+			collision.indices.size() >= 3 * 512 && collision.indices.size() % 3 == 0) {
+		PackedVector3Array faces;
+		faces.resize(collision.indices.size());
+		Vector3 *dst = faces.ptrw();
+		for (size_t i = 0; i < collision.indices.size(); ++i) {
+			dst[i] = to_vec3(collision.positions[collision.indices[i]]);
+		}
+		collision.prepared_jolt = vwc_prepare_jolt(faces);
+	}
 
 #ifdef VOXEL_ENABLE_SMOOTH_MESHING
 	const bool mesh_is_empty = VoxelMesher::is_mesh_empty(_surfaces_output.surfaces);
