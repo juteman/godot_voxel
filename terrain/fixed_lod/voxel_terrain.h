@@ -154,6 +154,11 @@ public:
 		uint64_t data_apply_max_result_us = 0;
 		uint64_t time_apply_mesh_total_us = 0;
 		uint64_t time_apply_mesh_visual_total_us = 0;
+		uint64_t time_visual_prepare_total_us = 0;
+		uint64_t time_visual_material_total_us = 0;
+		uint64_t time_visual_attach_total_us = 0;
+		uint64_t visual_threaded_total = 0;
+		uint64_t visual_fallback_total = 0;
 		uint64_t time_apply_mesh_collision_total_us = 0;
 		uint64_t time_prepare_collision_faces_total_us = 0;
 		uint64_t time_create_collision_resource_total_us = 0;

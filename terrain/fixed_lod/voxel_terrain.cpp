@@ -829,6 +829,11 @@ Dictionary VoxelTerrain::_b_get_statistics() const {
 	d["data_apply_max_result_us"] = _stats.data_apply_max_result_us;
 	d["time_apply_mesh_total_us"] = _stats.time_apply_mesh_total_us;
 	d["time_apply_mesh_visual_total_us"] = _stats.time_apply_mesh_visual_total_us;
+	d["time_visual_prepare_total_us"] = _stats.time_visual_prepare_total_us;
+	d["time_visual_material_total_us"] = _stats.time_visual_material_total_us;
+	d["time_visual_attach_total_us"] = _stats.time_visual_attach_total_us;
+	d["visual_threaded_total"] = _stats.visual_threaded_total;
+	d["visual_fallback_total"] = _stats.visual_fallback_total;
 	d["time_apply_mesh_collision_total_us"] = _stats.time_apply_mesh_collision_total_us;
 	d["time_prepare_collision_faces_total_us"] = _stats.time_prepare_collision_faces_total_us;
 	d["time_create_collision_resource_total_us"] = _stats.time_create_collision_resource_total_us;
@@ -1710,9 +1715,16 @@ void VoxelTerrain::process_viewers() {
 					}
 					plan_visual_view_steps(viewer, data_bounds);
 				}
+				// Pace the moving fringe of a wide view. A tile can queue 64 meshes,
+				// and an individual upload cannot be interrupted by the apply budget.
+				// Keep full throughput on initial fill, major jumps and teardown.
+				const bool fringe = viewer_exists && viewer.applied_visual_tiles.size() >= 512 &&
+						viewer.visual_steps.size() <= 512;
+				const uint64_t step_limit = fringe ? 5 : 12;
+				const uint64_t time_limit_us = fringe ? 600 : 1200;
 				while ((can_load_blocks || !viewer_exists) && viewer.next_visual_step < viewer.visual_steps.size() &&
-						_stats.visual_view_steps < 12 &&
-						(_stats.visual_view_steps == 0 || visual_clock.get_elapsed_microseconds() < 1200)) {
+						_stats.visual_view_steps < step_limit &&
+						(_stats.visual_view_steps == 0 || visual_clock.get_elapsed_microseconds() < time_limit_us)) {
 					apply_visual_view_step(viewer);
 					++_stats.visual_view_steps;
 				}
@@ -2409,7 +2421,14 @@ void VoxelTerrain::apply_visual_update(VoxelMeshBlockVT &block, VoxelEngine::Blo
 		);
 		shadow_occluder_mesh = build_mesh(ob.surfaces.shadow_occluder);
 	}
+	const uint64_t prepared_us = component_clock.get_elapsed_microseconds();
+	_stats.time_visual_prepare_total_us += prepared_us;
 	if (mesh.is_valid()) {
+		if (ob.has_mesh_resource) {
+			++_stats.visual_threaded_total;
+		} else {
+			++_stats.visual_fallback_total;
+		}
 		const unsigned int surface_count = mesh->get_surface_count();
 		for (unsigned int surface_index = 0; surface_index < surface_count; ++surface_index) {
 			const unsigned int material_index = material_indices[surface_index];
@@ -2418,6 +2437,8 @@ void VoxelTerrain::apply_visual_update(VoxelMeshBlockVT &block, VoxelEngine::Blo
 		}
 	}
 
+	const uint64_t material_us = component_clock.get_elapsed_microseconds();
+	_stats.time_visual_material_total_us += material_us - prepared_us;
 	if (mesh.is_null() && block.has_mesh()) {
 		// No surface anymore in this block
 #ifdef VOXEL_ENABLE_INSTANCER
@@ -2465,7 +2486,9 @@ void VoxelTerrain::apply_visual_update(VoxelMeshBlockVT &block, VoxelEngine::Blo
 		block.set_material_override(_material_override);
 	}
 
-	_stats.time_apply_mesh_visual_total_us += component_clock.get_elapsed_microseconds();
+	const uint64_t elapsed_us = component_clock.get_elapsed_microseconds();
+	_stats.time_visual_attach_total_us += elapsed_us - material_us;
+	_stats.time_apply_mesh_visual_total_us += elapsed_us;
 }
 
 void VoxelTerrain::apply_collision(VoxelMeshBlockVT &block, const VoxelMesher::Output &surfaces) {
